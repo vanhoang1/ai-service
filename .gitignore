@@ -36,6 +36,9 @@ knowledge/workflows/
 knowledge/architecture/
 knowledge/generated/
 
+# Project Knowledge Catalog (generated, rebuilt on KB rebuild)
+knowledge_catalog/
+
 # LangGraph
 .langgraph_api/
 

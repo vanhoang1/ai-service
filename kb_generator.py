@@ -1050,6 +1050,15 @@ class KBGeneratorManager:
             except Exception as _cat_exc:
                 logger.warning("[KB] Entity catalog build failed (non-fatal): %s", _cat_exc)
 
+            # Build Project Knowledge Catalog (PKC)
+            try:
+                from catalog.builder import build_catalog
+                build_catalog()
+                from catalog.store import reload_catalog_store
+                reload_catalog_store()
+            except Exception as _pkc_exc:
+                logger.warning("[Catalog] PKC build failed (non-fatal): %s", _pkc_exc)
+
             # Write initialization flag — marks KB as sealed for READ ONLY mode
             self._write_flag(result)
 

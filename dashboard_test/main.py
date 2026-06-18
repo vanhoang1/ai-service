@@ -30,6 +30,7 @@ import dashboard_test.tabs.test_control        as _p_test
 import dashboard_test.tabs.system_health       as _p_health
 import dashboard_test.tabs.architecture        as _p_arch
 import dashboard_test.tabs.kb_management       as _p_kb
+import dashboard_test.tabs.project_catalog     as _p_catalog
 
 
 # ── Ensure work directories exist ─────────────────────────────────────────────
@@ -69,13 +70,14 @@ st.caption(f"AI Service: `{AI_API_URL}` · Work: `{WORK_DIR}` · Test: `{TEST_DI
 
 
 # ── Tabs ───────────────────────────────────────────────────────────────────────
-tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
+tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
     "📨  Mail Workspace",
     "🔍  Email Investigation",
     "🧪  Test Control",
     "🔌  System Health  &  Provider",
     "🏛️  Architecture Analysis",
     "📚  Knowledge Base",
+    "📂  Project Catalog",
 ])
 
 with tab1:
@@ -95,6 +97,9 @@ with tab5:
 
 with tab6:
     _p_kb.render()
+
+with tab7:
+    _p_catalog.render()
 
 
 # ── Footer ─────────────────────────────────────────────────────────────────────

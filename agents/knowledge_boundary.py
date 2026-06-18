@@ -123,6 +123,24 @@ class EntityCatalog:
         self.load()
 
     def load(self) -> None:
+        # Try PKC CatalogStore first (richer entity set)
+        try:
+            from catalog.store import get_catalog_store
+            store = get_catalog_store()
+            store.ensure_loaded()
+            if not store.is_empty():
+                self._flat   = store.known_names()
+                self._groups = {"pkc": sorted(self._flat)}
+                logger.info(
+                    "[Boundary] Catalog loaded from CatalogStore: %d entities", len(self._flat)
+                )
+                return
+        except ImportError:
+            pass
+        except Exception as exc:
+            logger.debug("[Boundary] CatalogStore unavailable: %s — falling back to JSON", exc)
+
+        # Fallback: load from known_entities.json
         if not _CATALOG_PATH.exists():
             self._groups = {}
             self._flat   = set()
