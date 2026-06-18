@@ -40,7 +40,7 @@ from pydantic import BaseModel
 import kb_meta_db as meta
 from kb_meta_db import PRIORITY_WEIGHTS, UPLOADS_DIR, try_acquire_index_lock, release_index_lock
 
-router = APIRouter(prefix="/kb", tags=["knowledge-base"])
+router = APIRouter(prefix="/api/v1/kb", tags=["knowledge-base"])
 
 # ── In-memory task progress (upload queue) ────────────────────────────────────
 

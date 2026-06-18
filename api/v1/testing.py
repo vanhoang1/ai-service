@@ -107,7 +107,8 @@ async def test_retrieval(req: RetrievalRequest) -> dict:
     try:
         from kb_registry import get_kb_instance
         kb      = get_kb_instance()
-        results = kb.search(req.query, collection=req.collection, top_k=req.top_k)
+        # query_knowledge(collection_name, query, top_k) — collection is first arg
+        results = kb.query_knowledge(req.collection, req.query, top_k=req.top_k)
         elapsed = round((time.perf_counter() - t0) * 1000, 1)
         return {
             "ok":          True,

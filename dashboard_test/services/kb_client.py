@@ -1,63 +1,35 @@
 """
-services/kb_client.py — All /kb/* API calls for the Knowledge Base dashboard tab.
+dashboard_test/services/kb_client.py — All /api/v1/kb/* API calls.
 """
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Optional
 
-import requests
-
-from dashboard_test.config import AI_API_URL
-
-_BASE = f"{AI_API_URL}/kb"
-
-
-def _get(path: str, params: dict | None = None, timeout: float = 10.0) -> Optional[dict]:
-    try:
-        r = requests.get(f"{_BASE}{path}", params=params, timeout=timeout)
-        return r.json() if r.ok else {"_error": f"HTTP {r.status_code}: {r.text[:200]}"}
-    except requests.exceptions.ConnectionError:
-        return {"_error": "connection_refused"}
-    except Exception as exc:
-        return {"_error": str(exc)}
-
-
-def _post(path: str, json: dict | None = None, timeout: float = 10.0) -> Optional[dict]:
-    try:
-        r = requests.post(f"{_BASE}{path}", json=json, timeout=timeout)
-        return r.json() if r.ok else {"_error": f"HTTP {r.status_code}: {r.text[:200]}"}
-    except Exception as exc:
-        return {"_error": str(exc)}
-
-
-def _delete(path: str, json: dict | None = None, timeout: float = 10.0) -> Optional[dict]:
-    try:
-        r = requests.delete(f"{_BASE}{path}", json=json, timeout=timeout)
-        return r.json() if r.ok else {"_error": f"HTTP {r.status_code}: {r.text[:200]}"}
-    except Exception as exc:
-        return {"_error": str(exc)}
+from dashboard_test.services.api_client import get_client, R
 
 
 def get_status() -> dict:
-    return _get("/status") or {}
+    return get_client().get(R.KB_STATUS) or {}
 
 
 def list_documents(limit: int = 200) -> list[dict]:
-    result = _get("/documents", params={"limit": limit}) or {}
+    result = get_client().get(R.KB_DOCUMENTS, params={"limit": limit}) or {}
     return result.get("documents", [])
 
 
 def get_document(doc_id: str, max_chunks: int = 50) -> Optional[dict]:
-    return _get(f"/document/{doc_id}", params={"max_chunks": max_chunks})
+    data = get_client().get(f"{R.KB}/document/{doc_id}", params={"max_chunks": max_chunks})
+    return None if "_error" in data else data
 
 
 def get_upload_status(task_id: str) -> Optional[dict]:
-    return _get(f"/upload-status/{task_id}")
+    data = get_client().get(f"{R.KB}/upload-status/{task_id}")
+    return None if "_error" in data else data
 
 
 def search_kb(query: str, top_k: int = 5, collection: str = "business") -> dict:
-    return _get("/search", params={"query": query, "top_k": top_k, "collection": collection}) or {}
+    return get_client().get(R.KB_SEARCH, params={"query": query, "top_k": top_k, "collection": collection}) or {}
 
 
 def upload_document(
@@ -66,34 +38,28 @@ def upload_document(
     priority:   str = "NORMAL",
     uploaded_by: str = "dashboard",
 ) -> dict:
-    try:
-        r = requests.post(
-            f"{_BASE}/upload",
-            files={"file": (filename, file_bytes, "application/octet-stream")},
-            data={"priority": priority, "uploaded_by": uploaded_by},
-            timeout=60,
-        )
-        return r.json() if r.ok else {"_error": f"HTTP {r.status_code}: {r.text[:300]}"}
-    except requests.exceptions.ConnectionError:
-        return {"_error": "connection_refused"}
-    except Exception as exc:
-        return {"_error": str(exc)}
+    return get_client().post(
+        R.KB_UPLOAD,
+        files={"file": (filename, file_bytes, "application/octet-stream")},
+        data={"priority": priority, "uploaded_by": uploaded_by},
+        timeout=60,
+    )
 
 
 def reindex_document(doc_id: str) -> dict:
-    return _post(f"/reindex/{doc_id}") or {}
+    return get_client().post(f"{R.KB}/reindex/{doc_id}") or {}
 
 
 def delete_document(doc_id: str) -> dict:
-    return _delete(f"/document/{doc_id}") or {}
+    return get_client().delete(f"{R.KB}/document/{doc_id}") or {}
 
 
 def delete_documents(doc_ids: list[str]) -> dict:
-    return _delete("/documents", json={"document_ids": doc_ids}) or {}
+    return get_client().delete(R.KB_DOCUMENTS, body={"document_ids": doc_ids}) or {}
 
 
 def reset_kb(confirm_token: str) -> dict:
-    return _delete("/reset", json={"confirm_token": confirm_token}) or {}
+    return get_client().delete(f"{R.KB}/reset", body={"confirm_token": confirm_token}) or {}
 
 
 def get_audit_log(limit: int = 100) -> list[dict]:
@@ -108,35 +74,35 @@ def get_audit_log(limit: int = 100) -> list[dict]:
 
 
 def get_debug() -> dict:
-    return _get("/debug") or {}
+    return get_client().get(R.KB_DEBUG) or {}
 
 
 def get_health() -> dict:
-    return _get("/health") or {}
+    return get_client().get(R.KB_HEALTH) or {}
 
 
 def rebuild_kb() -> dict:
-    return _post("/rebuild") or {}
+    return get_client().post(R.KB_REBUILD) or {}
 
 
 def get_rebuild_status() -> dict:
-    return _get("/rebuild-status") or {}
+    return get_client().get(R.KB_REBUILD_STATUS) or {}
 
 
 def get_kb_config() -> dict:
-    return _get("/config") or {}
+    return get_client().get(R.KB_CONFIG) or {}
 
 
 def save_kb_config(config: dict) -> dict:
-    return _post("/config", json={"config": config}) or {}
+    return get_client().post(R.KB_CONFIG, body={"config": config}) or {}
 
 
 def validate_storage_path(path: str) -> dict:
-    return _post("/storage/validate", json={"path": path}) or {}
+    return get_client().post(R.KB_STORAGE_VALIDATE, body={"path": path}) or {}
 
 
 def migrate_storage(new_path: str, mode: str = "copy") -> dict:
-    return _post("/storage/migrate", json={
+    return get_client().post(R.KB_STORAGE_MIGRATE, body={
         "new_chroma_path": new_path,
         "mode":            mode,
         "confirm_token":   "MIGRATE KB",
