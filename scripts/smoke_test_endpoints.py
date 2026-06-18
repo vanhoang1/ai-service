@@ -41,6 +41,8 @@ _ENDPOINTS: list[tuple] = [
     ("GET",  "/api/v1/kb/debug",        True,  "KB debug info"),
     ("GET",  "/api/v1/kb/config",       True,  "KB config"),
     ("GET",  "/api/v1/kb/rebuild-status", True, "KB rebuild status"),
+    ("GET",  "/api/v1/kb/statistics",     True,  "KB statistics"),
+    ("GET",  "/api/v1/kb/collections",    True,  "KB collections"),
 
     # Versioned API — Catalog
     ("GET",  "/api/v1/catalog",              True,  "Catalog manifest"),

@@ -52,6 +52,11 @@ class _Routes:
     KB_CONFIG      = "/api/v1/kb/config"
     KB_STORAGE_VALIDATE = "/api/v1/kb/storage/validate"
     KB_STORAGE_MIGRATE  = "/api/v1/kb/storage/migrate"
+    KB_STATISTICS    = "/api/v1/kb/statistics"
+    KB_COLLECTIONS   = "/api/v1/kb/collections"
+    KB_SCAN          = "/api/v1/kb/scan"
+    KB_CANCEL        = "/api/v1/kb/cancel"
+    KB_DELETE_ALL    = "/api/v1/kb/all"
 
     # Catalog
     CATALOG        = "/api/v1/catalog"
@@ -163,6 +168,25 @@ class ApiClient:
             return r.json() if r.ok else {"_error": f"HTTP {r.status_code}", "_body": r.text[:300]}
         except requests.exceptions.ConnectionError:
             return {"_error": "connection_refused", "_url": self._url(path)}
+        except Exception as exc:
+            return {"_error": str(exc), "_url": self._url(path)}
+
+    def patch(
+        self,
+        path: str,
+        body: Optional[dict] = None,
+        timeout: float = 10.0,
+    ) -> dict:
+        try:
+            kw: dict = {"timeout": timeout}
+            if body is not None:
+                kw["json"] = body
+            r = requests.patch(self._url(path), **kw)
+            return r.json() if r.ok else {"_error": f"HTTP {r.status_code}", "_body": r.text[:300]}
+        except requests.exceptions.ConnectionError:
+            return {"_error": "connection_refused", "_url": self._url(path)}
+        except requests.exceptions.Timeout:
+            return {"_error": "timeout", "_url": self._url(path)}
         except Exception as exc:
             return {"_error": str(exc), "_url": self._url(path)}
 

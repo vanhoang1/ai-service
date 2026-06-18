@@ -4,6 +4,8 @@ api/v1/kb.py — Knowledge Base Management API.
 Endpoints:
     GET    /kb/status              → overview stats
     GET    /kb/health              → detailed health: paths, sizes, embedding model
+    GET    /kb/statistics          → extended stats: docs + ChromaDB counts + pipeline state
+    GET    /kb/collections         → list all ChromaDB collections with vector counts
     GET    /kb/documents           → list all managed documents
     GET    /kb/document/{id}       → single doc + chunk list
     GET    /kb/search              → semantic search with priority weighting
@@ -15,13 +17,19 @@ Endpoints:
     POST   /kb/upload              → upload new document
     POST   /kb/reindex/{id}        → re-index a single document
     POST   /kb/rebuild             → trigger full KB rebuild via kb-generator
+    POST   /kb/scan                → trigger incremental document scan
+    POST   /kb/cancel              → release the indexing lock
     POST   /kb/config              → save KB config keys to .env
     POST   /kb/storage/validate    → validate a storage path (write permission, space)
     POST   /kb/storage/migrate     → migrate ChromaDB to new path (copy/move/path-only)
 
+    PATCH  /kb/config              → partial config update (individual keys only)
+
     DELETE /kb/document/{id}       → delete single document
     DELETE /kb/documents           → delete selected documents (body: list of IDs)
-    DELETE /kb/reset               → wipe entire KB (token: DELETE KB)
+    DELETE /kb/collection/{name}   → clear a single ChromaDB collection
+    DELETE /kb/all                 → clear all vectors + metadata (token: DELETE ALL)
+    DELETE /kb/reset               → wipe entire KB including generated docs (token: DELETE KB)
 """
 from __future__ import annotations
 
@@ -1032,3 +1040,202 @@ async def kb_migrate_storage(req: StorageMigrateRequest):
 
     result["note"] = "KB_CHROMA_PATH updated in .env — restart AI Service for permanent effect"
     return result
+
+
+# ── GET /kb/statistics ────────────────────────────────────────────────────────
+
+@router.get("/statistics")
+async def kb_statistics():
+    """Aggregate statistics: meta DB counts + ChromaDB vector counts + pipeline state."""
+    db_stats = meta.get_stats()
+
+    collection_counts: dict = {}
+    try:
+        from kb_registry import get_kb_instance
+        kb = get_kb_instance()
+        for short_name in ("business", "source_code", "technical"):
+            try:
+                collection_counts[short_name] = kb._resolve_store(short_name)._collection.count()
+            except Exception:
+                collection_counts[short_name] = -1
+    except Exception:
+        collection_counts = {}
+
+    pipeline_info: dict = {}
+    try:
+        from data_pipeline import get_pipeline
+        ps = get_pipeline().get_status()
+        pipeline_info = {
+            "running":       ps.get("running", False),
+            "last_scan_at":  ps.get("last_scan_at"),
+            "tracked_files": ps.get("tracked_files", 0),
+        }
+    except Exception:
+        pass
+
+    return {
+        "documents":     db_stats,
+        "vector_counts": collection_counts,
+        "total_vectors": sum(v for v in collection_counts.values() if v >= 0),
+        "is_indexing":   meta.is_indexing(),
+        "pipeline":      pipeline_info,
+    }
+
+
+# ── GET /kb/collections ───────────────────────────────────────────────────────
+
+_COLLECTION_FULL_NAMES = {
+    "business":    "business_collection",
+    "source_code": "source_code_collection",
+    "technical":   "technical_collection",
+}
+
+
+@router.get("/collections")
+async def kb_list_collections():
+    """List all ChromaDB collections with vector counts."""
+    result = []
+    try:
+        from kb_registry import get_kb_instance
+        kb = get_kb_instance()
+        for short_name, full_name in _COLLECTION_FULL_NAMES.items():
+            try:
+                count  = kb._resolve_store(short_name)._collection.count()
+                status = "ok"
+            except Exception as exc:
+                count  = -1
+                status = str(exc)[:60]
+            result.append({
+                "name":         short_name,
+                "full_name":    full_name,
+                "vector_count": count,
+                "status":       status,
+            })
+    except Exception as exc:
+        return {"collections": [], "error": str(exc)}
+    return {"collections": result, "total": len(result)}
+
+
+# ── POST /kb/scan ─────────────────────────────────────────────────────────────
+
+class ScanRequest(BaseModel):
+    collection: str = "all"   # "all" | "business" | "source_code" | "technical"
+
+
+@router.post("/scan")
+async def kb_scan(req: ScanRequest):
+    """Trigger incremental document scan via data_pipeline (non-blocking, runs in background thread)."""
+    from data_pipeline import get_pipeline
+    result = get_pipeline().trigger_now(req.collection)
+    if not result.get("ok"):
+        raise HTTPException(status_code=409, detail=result.get("error", "Scan could not start"))
+    return result
+
+
+# ── POST /kb/cancel ───────────────────────────────────────────────────────────
+
+@router.post("/cancel")
+async def kb_cancel():
+    """Release the indexing lock so stalled workers can be interrupted."""
+    if not meta.is_indexing():
+        return {"cancelled": False, "message": "No indexing in progress"}
+    release_index_lock()
+    meta.log_action("CANCEL_INDEXING", details="lock released via API")
+    return {"cancelled": True, "message": "Indexing lock released — current batch will finish then stop"}
+
+
+# ── DELETE /kb/collection/{name} ──────────────────────────────────────────────
+
+_ALLOWED_COLLECTIONS = {"business", "source_code", "technical"}
+
+
+@router.delete("/collection/{name}")
+async def kb_delete_collection(name: str):
+    """Clear all vectors from a single ChromaDB collection."""
+    if name not in _ALLOWED_COLLECTIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown collection '{name}'. Allowed: {', '.join(sorted(_ALLOWED_COLLECTIONS))}",
+        )
+    if meta.is_indexing():
+        raise HTTPException(status_code=409, detail="KB indexing is running — stop it first")
+
+    from kb_registry import get_kb_instance
+    kb = get_kb_instance()
+    try:
+        kb.clear_collection(name)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to clear collection: {exc}")
+
+    meta.log_action("CLEAR_COLLECTION", details=f"collection={name}")
+    return {"cleared": True, "collection": name}
+
+
+# ── DELETE /kb/all ────────────────────────────────────────────────────────────
+
+class DeleteAllRequest(BaseModel):
+    confirm_token: str   # must equal "DELETE ALL"
+
+
+@router.delete("/all")
+async def kb_delete_all(req: DeleteAllRequest):
+    """
+    Clear all ChromaDB vectors + SQLite metadata.
+    Does NOT touch generated markdown docs or kb_initialized.flag.
+    Use DELETE /reset to wipe everything including generated docs.
+    """
+    if req.confirm_token != "DELETE ALL":
+        raise HTTPException(status_code=400, detail="Confirmation token must be exactly: DELETE ALL")
+    if meta.is_indexing():
+        raise HTTPException(status_code=409, detail="KB indexing is running — stop it first")
+
+    cleared_collections = 0
+    try:
+        from kb_registry import get_kb_instance
+        kb = get_kb_instance()
+        for col_name in ("business", "source_code", "technical"):
+            try:
+                kb.clear_collection(col_name)
+                cleared_collections += 1
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    n_docs = meta.delete_all_documents()
+    meta.log_action("DELETE_ALL", details=f"collections={cleared_collections},documents={n_docs}")
+    return {
+        "deleted":             True,
+        "collections_cleared": cleared_collections,
+        "documents_removed":   n_docs,
+        "note": "Generated KB docs and cache were NOT removed. Use DELETE /reset to wipe everything.",
+    }
+
+
+# ── PATCH /kb/config ──────────────────────────────────────────────────────────
+
+class ConfigPatchRequest(BaseModel):
+    updates: dict   # {key: value} — only provided keys are written; other keys untouched
+
+
+@router.patch("/config")
+async def kb_patch_config(req: ConfigPatchRequest):
+    """Partial config update — writes only the keys provided (POST /config replaces all)."""
+    if not req.updates:
+        raise HTTPException(status_code=400, detail="No updates provided")
+
+    allowed  = set(_KB_CONFIG_KEYS)
+    saved:   dict = {}
+    skipped: dict = {}
+    for key, value in req.updates.items():
+        if key in allowed:
+            _write_env_var(key, str(value))
+            saved[key] = value
+        else:
+            skipped[key] = "not in allowed config keys"
+
+    return {
+        "saved":   saved,
+        "skipped": skipped,
+        "note":    "Restart AI Service to apply storage path changes",
+    }

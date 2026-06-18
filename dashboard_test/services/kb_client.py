@@ -107,3 +107,39 @@ def migrate_storage(new_path: str, mode: str = "copy") -> dict:
         "mode":            mode,
         "confirm_token":   "MIGRATE KB",
     }) or {}
+
+
+def get_statistics() -> dict:
+    """GET /api/v1/kb/statistics — aggregate stats: docs + ChromaDB counts + pipeline state."""
+    return get_client().get(R.KB_STATISTICS) or {}
+
+
+def list_collections() -> list[dict]:
+    """GET /api/v1/kb/collections — list all ChromaDB collections with vector counts."""
+    result = get_client().get(R.KB_COLLECTIONS) or {}
+    return result.get("collections", [])
+
+
+def scan_kb(collection: str = "all") -> dict:
+    """POST /api/v1/kb/scan — trigger incremental document scan."""
+    return get_client().post(R.KB_SCAN, body={"collection": collection}) or {}
+
+
+def cancel_indexing() -> dict:
+    """POST /api/v1/kb/cancel — release the indexing lock."""
+    return get_client().post(R.KB_CANCEL) or {}
+
+
+def delete_collection(name: str) -> dict:
+    """DELETE /api/v1/kb/collection/{name} — clear all vectors in one collection."""
+    return get_client().delete(f"{R.KB}/collection/{name}") or {}
+
+
+def delete_all_kb(confirm_token: str = "DELETE ALL") -> dict:
+    """DELETE /api/v1/kb/all — clear all vectors + metadata (NOT generated docs)."""
+    return get_client().delete(R.KB_DELETE_ALL, body={"confirm_token": confirm_token}) or {}
+
+
+def patch_kb_config(updates: dict) -> dict:
+    """PATCH /api/v1/kb/config — partial config update (only specified keys written)."""
+    return get_client().patch(R.KB_CONFIG, body={"updates": updates}) or {}
