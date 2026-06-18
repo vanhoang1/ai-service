@@ -1,0 +1,64 @@
+# =============================================================================
+# Gift-Shop AI System — Model Configuration
+# Sửa file này để thay đổi toàn bộ model mà không cần đụng vào code.
+# Restart server để áp dụng, hoặc gọi: POST /model-router/reload
+# =============================================================================
+
+llm:
+
+  # ── Intake Agent (phân loại câu hỏi) ────────────────────────────────────────
+  # Yêu cầu: theo dõi instruction tốt, JSON output chính xác
+  # Ollama tốt: hermes3:8b, llama3.2:3b, mistral:7b
+  # Cloud tốt : gpt-4o-mini, claude-3-haiku-20240307
+  intake:
+    provider: ollama            # ollama | openai | anthropic | gemini
+    model: hermes3:8b
+    temperature: 0              # 0 = deterministic cho JSON parsing
+    format: json                # ollama: ép structured output
+
+  # ── Expert Agents (trả lời chuyên sâu) ──────────────────────────────────────
+  # Yêu cầu: hiểu tiếng Việt tốt, reasoning logic, độ chính xác cao
+  # Ollama tốt: qwen2.5:7b, qwen2.5:14b, mistral-nemo
+  # Cloud tốt : gpt-4o, claude-3-5-sonnet-20241022, gemini-1.5-pro
+  expert:
+    provider: ollama
+    model: qwen2.5:7b
+    temperature: 0.2            # hơi sáng tạo nhưng vẫn kiểm soát được
+
+  # ── Embedding Model (RAG & Semantic Cache) ──────────────────────────────────
+  # Yêu cầu: đa ngữ, hỗ trợ tiếng Việt tốt
+  # Ollama tốt: bge-m3, nomic-embed-text
+  # Cloud tốt : text-embedding-3-small (OpenAI), embed-multilingual-v3.0 (Cohere)
+  embedding:
+    provider: ollama
+    model: bge-m3
+
+# =============================================================================
+# Ví dụ chuyển sang OpenAI (uncomment và điền key vào .env):
+#
+#  intake:
+#    provider: openai
+#    model: gpt-4o-mini
+#    temperature: 0
+#
+#  expert:
+#    provider: openai
+#    model: gpt-4o
+#    temperature: 0.2
+#
+#  embedding:
+#    provider: openai
+#    model: text-embedding-3-small
+#
+# .env thêm: OPENAI_API_KEY=sk-...
+# =============================================================================
+#
+# Ví dụ chuyển sang Anthropic:
+#
+#  expert:
+#    provider: anthropic
+#    model: claude-3-5-sonnet-20241022
+#    temperature: 0.2
+#
+# .env thêm: ANTHROPIC_API_KEY=sk-ant-...
+# =============================================================================

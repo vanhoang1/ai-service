@@ -1,0 +1,91 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+# =============================================================================
+# Project metadata
+# =============================================================================
+
+[project]
+name        = "gift-shop-ai"
+version     = "3.0.0"
+description = "Gift-Shop POS AI Agent — LangGraph Server (Chat + Ingestion)"
+readme      = "README.md"
+requires-python = ">=3.11"
+
+dependencies = [
+    # ── LangGraph / LangChain ecosystem ──────────────────────────────────────
+    "langgraph>=0.2",
+    "langchain>=0.3",
+    "langchain-core>=0.3",
+    "langchain-text-splitters>=0.3",
+    "langchain-chroma>=0.1",
+    "langchain-ollama>=0.2",
+    "langsmith>=0.1",
+
+    # ── Vector store ──────────────────────────────────────────────────────────
+    "chromadb>=0.5",
+
+    # ── FastAPI serving (chat_server.py) ──────────────────────────────────────
+    "fastapi>=0.100",
+    "uvicorn[standard]>=0.24",
+
+    # ── Data pipeline ─────────────────────────────────────────────────────────
+    "apscheduler>=3.10",
+    "watchdog>=4.0",
+
+    # ── Utilities ─────────────────────────────────────────────────────────────
+    "python-dotenv>=1.0",
+    "pyyaml>=6.0",
+    "numpy>=1.26",
+    "pypdf>=3.0",
+]
+
+# =============================================================================
+# Optional dependencies — cài theo provider LLM cần dùng
+# pip install ".[openai]"          → dùng OpenAI / Azure OpenAI
+# pip install ".[anthropic]"       → dùng Claude
+# pip install ".[gemini]"          → dùng Gemini
+# pip install ".[all-providers]"   → cài tất cả
+# pip install ".[dev]"             → thêm langgraph-cli cho `langgraph dev`
+# =============================================================================
+
+[project.optional-dependencies]
+openai = [
+    "langchain-openai>=0.1",
+]
+anthropic = [
+    "langchain-anthropic>=0.1",
+]
+gemini = [
+    "langchain-google-genai>=1.0",
+]
+all-providers = [
+    "langchain-openai>=0.1",
+    "langchain-anthropic>=0.1",
+    "langchain-google-genai>=1.0",
+]
+dev = [
+    # langgraph-cli cần để chạy `langgraph dev` và `langgraph build`
+    # [inmem] thêm langgraph-checkpoint-sqlite cho in-memory checkpointing
+    "langgraph-cli[inmem]>=0.1",
+]
+
+# =============================================================================
+# Package discovery
+# setuptools sẽ tìm package agents/ (có __init__.py)
+# Root-level modules (graphs.py, workflow.py, ...) được LangGraph CLI
+# thêm vào sys.path tự động qua editable install.
+# =============================================================================
+
+[tool.setuptools.packages.find]
+where   = ["."]
+include = ["agents*"]
+
+# =============================================================================
+# Ruff linting (tùy chọn)
+# =============================================================================
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"

@@ -1,0 +1,79 @@
+version: "3.9"
+
+# =============================================================================
+# Gift-Shop AI Service — Docker Compose
+#
+# Services:
+#   ai-service  : FastAPI AI backend (port 8000)
+#   chromadb    : ChromaDB vector database (port 8001)   [optional standalone]
+#
+# Usage:
+#   docker-compose up                    # start all services
+#   docker-compose up ai-service         # start AI service only (uses host Ollama)
+#   docker-compose logs -f ai-service    # follow logs
+#   docker-compose down                  # stop and remove containers
+# =============================================================================
+
+services:
+  # ── AI Service ──────────────────────────────────────────────────────────────
+  ai-service:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: gift-shop-ai-service:latest
+    container_name: gift-shop-ai-service
+    restart: unless-stopped
+    ports:
+      - "${AI_PORT:-8000}:8000"
+    env_file:
+      - .env
+    environment:
+      # Ollama running on the Docker host machine
+      - OLLAMA_API_BASE=http://host.docker.internal:11434
+      - OLLAMA_BASE_URL=http://host.docker.internal:11434
+      # Override work/test dirs inside container
+      - WORK_DIR=/work
+      - TEST_DIR=/test
+    volumes:
+      - chroma_data:/app/chroma_db
+      - work_data:/work
+      - test_data:/test
+    extra_hosts:
+      # Allow container to reach host Ollama on all platforms
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    depends_on: []
+
+  # ── ChromaDB standalone (optional) ──────────────────────────────────────────
+  # Uncomment to run ChromaDB as a separate container.
+  # The ai-service uses embedded ChromaDB by default (no separate container needed).
+  #
+  # chromadb:
+  #   image: chromadb/chroma:latest
+  #   container_name: gift-shop-chromadb
+  #   restart: unless-stopped
+  #   ports:
+  #     - "8001:8000"
+  #   volumes:
+  #     - chroma_data:/chroma/chroma
+  #   environment:
+  #     - IS_PERSISTENT=TRUE
+  #     - PERSIST_DIRECTORY=/chroma/chroma
+  #     - ANONYMIZED_TELEMETRY=FALSE
+
+volumes:
+  chroma_data:
+    driver: local
+  work_data:
+    driver: local
+  test_data:
+    driver: local
+
+networks:
+  default:
+    name: gift-shop-network
