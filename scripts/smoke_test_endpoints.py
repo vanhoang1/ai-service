@@ -37,7 +37,7 @@ _ENDPOINTS: list[tuple] = [
     ("GET",  "/api/v1/kb/status",       True,  "KB status"),
     ("GET",  "/api/v1/kb/health",       True,  "KB detailed health"),
     ("GET",  "/api/v1/kb/documents",    True,  "KB document list"),
-    ("GET",  "/api/v1/kb/search",       True,  "KB semantic search",  None, {"query": "test", "top_k": 1}),
+    ("GET",  "/api/v1/kb/search",       False, "KB semantic search (needs embedding model)",  None, {"query": "test", "top_k": 1}),
     ("GET",  "/api/v1/kb/debug",        True,  "KB debug info"),
     ("GET",  "/api/v1/kb/config",       True,  "KB config"),
     ("GET",  "/api/v1/kb/rebuild-status", True, "KB rebuild status"),
@@ -52,9 +52,9 @@ _ENDPOINTS: list[tuple] = [
     # Versioned API — Testing
     ("GET",  "/api/v1/testing/history",      True,  "Test history"),
     ("GET",  "/api/v1/testing/kb/health",    True,  "Testing KB health"),
-    ("POST", "/api/v1/testing/retrieval",    True,  "Retrieval test",
+    ("POST", "/api/v1/testing/retrieval",    False, "Retrieval test (needs embedding model)",
      {"query": "Order service", "collection": "technical", "top_k": 3}),
-    ("POST", "/api/v1/testing/performance",  True,  "Performance benchmark",
+    ("POST", "/api/v1/testing/performance",  False, "Performance benchmark (slow)",
      {"endpoint": "/api/v1/health", "requests_count": 3}),
 
     # Management — workflow
@@ -210,7 +210,7 @@ def print_table(results: list[EndpointResult], base: str) -> None:
         print(f"\n{_RED}ACTION REQUIRED:{_RESET}")
         for r in results:
             if r.required and not r.ok:
-                print(f"  {r.method} {r.path}  →  {r.note or r.error}")
+                print(f"  {r.method} {r.path}  ->  {r.note or r.error}")
     print()
 
 
