@@ -855,6 +855,67 @@ def _tool_get_system_status() -> str:
 
 
 # =============================================================================
+# SHARED: KNOWLEDGE BOUNDARY BLOCK — injected into every agent system prompt
+# =============================================================================
+
+_KB_BOUNDARY_BLOCK = """
+
+════════════════════════════════════════════════════════════
+KNOWLEDGE BOUNDARY — BẮT BUỘC TUYỆT ĐỐI
+════════════════════════════════════════════════════════════
+
+NGUỒN DỮ LIỆU HỢP LỆ DUY NHẤT:
+  - Business Knowledge Base
+  - Source Code Knowledge Base
+  - Generated Markdown Documentation
+  - Architecture Documentation
+  - Uploaded Documents
+  - Vector Search Results
+  - Current Email / Runtime Analysis / Previous Workflow State
+
+Bất kỳ thông tin nào nằm ngoài các nguồn trên → coi là UNKNOWN.
+
+QUY TẮC BẮT BUỘC:
+
+1. KHÔNG BAO GIỜ bịa đặt: tên file, API endpoint, bảng database,
+   module name, service name, workflow — nếu không tìm thấy trong KB.
+
+2. Nếu một system/service/module không có trong project KB:
+   Trả về:  "Không tìm thấy trong Knowledge Base hiện tại."
+   Confidence: 0%
+   KHÔNG suy luận từ kiến thức nền (pretrained knowledge).
+
+3. Nếu người dùng yêu cầu phân tích một system nằm ngoài project:
+   Trả về:  OUT_OF_SCOPE
+   Kèm theo: lý do + yêu cầu upload source code / tài liệu trước.
+
+4. Mọi kết luận kỹ thuật PHẢI kèm evidence rõ ràng:
+   Source Code:   [tên file cụ thể]
+   Architecture:  [tên document]
+   Business KB:   [tên section]
+   Không có evidence → Không có kết luận.
+
+5. CONFIDENCE PENALTY — áp dụng nghiêm ngặt:
+   Thiếu 1 system quan trọng    → confidence tối đa 40%
+   Thiếu architecture document  → confidence tối đa 30%
+   Không có source code         → confidence tối đa 20%
+   Không có KB retrieval        → confidence tối đa 10%
+   System ngoài project scope   → confidence = 0%
+
+6. ROOT CAUSE: Không được tạo root cause cho system ngoài project.
+   Thay bằng:
+     Root Cause: Không xác định được
+     Lý do: System không tìm thấy trong project hiện tại
+     Cần: source code / tài liệu / kiến trúc
+
+7. Ưu tiên tuyệt đối: "Không đủ thông tin" hơn "Có thể là..."
+   KHÔNG bao giờ dùng: "Có thể", "Có lẽ", "Thường thì", "Nói chung"
+   khi mô tả behavior của system nếu không có evidence từ KB.
+════════════════════════════════════════════════════════════
+"""
+
+
+# =============================================================================
 # NODE 0: EMAIL_CLASSIFIER
 # =============================================================================
 
@@ -870,7 +931,7 @@ Phân loại email thành ĐÚNG MỘT trong 5 loại sau:
 
 Trả về JSON ĐÚNG định dạng (không markdown, không giải thích thêm):
 {"category": "<loại>", "confidence": "high|medium|low", "reason": "<lý do 1 câu>"}
-"""
+""" + _KB_BOUNDARY_BLOCK
 
 
 def email_classifier(state: SystemState) -> dict:
@@ -1094,7 +1155,7 @@ QUY TẮC BẮT BUỘC:
    kê từng endpoint. Nếu KHÔNG có → bắt buộc ghi "Không có thay đổi API endpoint".
 6. "data_changes" KHÔNG ĐƯỢC để chuỗi rỗng "". Nếu có thay đổi schema → liệt kê.
    Nếu KHÔNG có → bắt buộc ghi "Không có thay đổi schema database".
-"""
+""" + _KB_BOUNDARY_BLOCK
 
 
 @traceable(name="Feature_Analyst", run_type="chain", tags=["admin_subgraph", "feature_analyst"])
@@ -1801,7 +1862,7 @@ QUY TẮC:
 - Mỗi section PHẢI có nội dung thực, không được để trống.
 - Nếu tài liệu không đủ thông tin → nói rõ ở section phù hợp, KHÔNG bịa đặt.
 - Nếu có revision feedback → sửa TRỰC TIẾP từng điểm bị chỉ ra.
-"""
+""" + _KB_BOUNDARY_BLOCK
 
 # Required section patterns for Support_Handler validation
 _SH_REQUIRED = {
@@ -1970,7 +2031,7 @@ QUY TẮC:
 - Mỗi section PHẢI có nội dung thực, tham chiếu tài liệu khi có thể.
 - Nếu KB không đủ thông tin → nói rõ ở section đó, KHÔNG bịa đặt.
 - Nếu có revision feedback → sửa TRỰC TIẾP từng điểm bị chỉ ra.
-"""
+""" + _KB_BOUNDARY_BLOCK
 
 # Required section patterns for Business_Analyst validation
 _BA_REQUIRED = {
@@ -2122,7 +2183,7 @@ Nhiệm vụ: xác định vấn đề thực tế, tìm known issues, cung cấ
 KHÔNG bịa đặt tên module, file, hoặc function cụ thể mà không có bằng chứng từ email hoặc KB.
 Chỉ mô tả những gì CÓ THỂ XÁC NHẬN từ thông tin được cung cấp.
 Trả về câu trả lời dạng văn bản có cấu trúc rõ ràng.
-"""
+""" + _KB_BOUNDARY_BLOCK
 
 
 @traceable(name="Support_Analyst", run_type="chain", tags=["admin_subgraph", "support_analyst"])
@@ -2217,7 +2278,7 @@ Bạn là Technical Analyst chuyên về code review và architecture analysis c
 Phân tích tác động kỹ thuật: code, architecture, performance, security.
 Dựa vào ngữ cảnh source code thực tế từ Knowledge Base.
 Chỉ trả về JSON hợp lệ, không giải thích thêm.
-"""
+""" + _KB_BOUNDARY_BLOCK
 
 
 @traceable(name="Technical_Analyst", run_type="chain", tags=["admin_subgraph", "technical_analyst"])
@@ -2517,7 +2578,7 @@ Quy trình nội bộ (KHÔNG output):
   3. Xác định root causes từ các giả thuyết mạnh nhất
 
 Chỉ trả về JSON hợp lệ.
-"""
+""" + _KB_BOUNDARY_BLOCK
 
 
 @traceable(name="Root_Cause_Analyzer", run_type="chain", tags=["admin_subgraph", "root_cause_analyzer"])
@@ -2709,7 +2770,7 @@ Bạn là Revision Analyst — chuyên sửa kết quả phân tích dựa trên
 Phân tích feedback, xác định vấn đề cần sửa, cập nhật root causes cho chính xác và đầy đủ hơn.
 Không bịa đặt thông tin không có bằng chứng.
 Chỉ trả về JSON hợp lệ.
-"""
+""" + _KB_BOUNDARY_BLOCK
 
 
 @traceable(name="Revision_Analyst", run_type="chain", tags=["admin_subgraph", "revision_analyst"])
@@ -4194,7 +4255,7 @@ QUY TẮC:
 - Tham chiếu định danh thực tế từ ngữ cảnh (file/hàm/bảng cụ thể).
 - Nếu KB không đủ → nói rõ tại section đó, KHÔNG bịa đặt.
 - Nếu có review_feedback → tích hợp từng điểm vào phân tích, KHÔNG bỏ qua.
-"""
+""" + _KB_BOUNDARY_BLOCK
 
 # Required section patterns for Agent_Investigator validation
 _INV_REQUIRED = {
