@@ -15,6 +15,12 @@ from dashboard_test.config import MAIL_OUT
 from dashboard_test.services.api_client import get_client, R
 
 
+def get_latest_report() -> Optional[dict]:
+    """GET /api/v1/investigation/report — latest investigation report (architecture tab)."""
+    data = get_client().get(R.INVESTIGATION_REPORT, timeout=5)
+    return None if "_error" in data else data
+
+
 def get_investigation_report(run_id: str) -> Optional[dict]:
     """GET /workspace/result/{run_id} — fetch finished report from AI service."""
     data = get_client().get(f"{R.WORKSPACE_RESULT}/{run_id}", timeout=10)

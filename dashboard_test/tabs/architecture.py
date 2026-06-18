@@ -8,9 +8,8 @@ Suspicious Areas, Evidence Explorer, Impact Analysis, Similar Risks, Recommended
 from __future__ import annotations
 
 import streamlit as st
-import requests
-
 from dashboard_test.config import AI_API_URL
+from dashboard_test.services.investigation_client import get_latest_report
 
 
 def _chain_html(nodes: list) -> str:
@@ -97,15 +96,10 @@ def _load_report() -> dict | None:
     cache_key = "_investigation_report_cache"
     if st.session_state.get(cache_key):
         return st.session_state[cache_key]
-    try:
-        r = requests.get(f"{AI_API_URL}/api/v1/investigation/report", timeout=5)
-        if r.ok:
-            data = r.json()
-            st.session_state[cache_key] = data
-            return data
-    except Exception:
-        pass
-    return None
+    data = get_latest_report()
+    if data is not None:
+        st.session_state[cache_key] = data
+    return data
 
 
 def render() -> None:

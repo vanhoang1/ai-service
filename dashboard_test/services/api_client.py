@@ -64,6 +64,11 @@ class _Routes:
     CATALOG_SEARCH = "/api/v1/catalog/search"
     CATALOG_REBUILD = "/api/v1/catalog/rebuild"
 
+    # Investigation
+    INVESTIGATION        = "/api/v1/investigation"
+    INVESTIGATION_REPORT = "/api/v1/investigation/report"
+    INVESTIGATION_LIST   = "/api/v1/investigation/list"
+
     # Testing
     TESTING        = "/api/v1/testing"     # base prefix
     TESTING_HISTORY    = "/api/v1/testing/history"

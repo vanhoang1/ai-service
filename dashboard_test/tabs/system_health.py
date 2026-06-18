@@ -6,7 +6,7 @@ from __future__ import annotations
 import streamlit as st
 
 from dashboard_test.config import AI_API_URL, OLLAMA_URL, LANGSMITH_ENDPOINT
-from dashboard_test.services.health_client import check_all_services, get_detailed_health, ping
+from dashboard_test.services.health_client import check_all_services, get_detailed_health
 from dashboard_test.services.ai_client import get_llm_config, reload_model_config, stream_chat
 
 

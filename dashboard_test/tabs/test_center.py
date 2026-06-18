@@ -15,7 +15,7 @@ from typing import Any, Optional
 
 import streamlit as st
 
-from dashboard_test.config import AI_API_URL, TEST_REPORTS, TEST_LOGS
+from dashboard_test.config import TEST_REPORTS, TEST_LOGS
 from dashboard_test.components.styles import COLORS
 
 # ── Constants ─────────────────────────────────────────────────────────────────
@@ -745,10 +745,9 @@ def _tab_kb_retrieval() -> None:
 
                 # KB Generator status
                 try:
-                    import requests as _req
-                    r = _req.get(f"{AI_API_URL}/kb-generator/status", timeout=5)
-                    if r.ok:
-                        s = r.json()
+                    from dashboard_test.services.api_client import get_client, R
+                    s = get_client().get(R.KB_GENERATOR_STATUS, timeout=5)
+                    if "_error" not in s:
                         st.markdown("---")
                         st.markdown(
                             f'**KB Generator:** `{s.get("phase","—")}` — '

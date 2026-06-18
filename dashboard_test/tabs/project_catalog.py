@@ -12,21 +12,17 @@ from typing import Any
 
 import streamlit as st
 
-from dashboard_test.config import AI_API_URL
-
 _ROOT         = Path(__file__).parent.parent.parent
 _CATALOG_DIR  = _ROOT / "knowledge_catalog"
 
 # ── API helpers ────────────────────────────────────────────────────────────────
-import requests
+from dashboard_test.services.api_client import get_client, R
 
 def _api_get(path: str, params: dict | None = None) -> dict | list | None:
-    try:
-        r = requests.get(f"{AI_API_URL}/api/v1/catalog{path}",
-                         params=params, timeout=8)
-        return r.json() if r.ok else None
-    except Exception:
+    result = get_client().get(f"{R.CATALOG}{path}", params=params, timeout=8)
+    if isinstance(result, dict) and "_error" in result:
         return None
+    return result
 
 
 def _load_json(filename: str) -> Any:
