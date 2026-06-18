@@ -167,6 +167,13 @@ class SystemState(TypedDict, total=False):
     human_review_package:     Optional[dict]       # Human_Review escalation package
     revision_target:          Optional[str]        # Global_Reviewer → which node to re-run on retry
 
+    # ── Knowledge Boundary Validator ─────────────────────────────────────────
+    scope_status:     Optional[str]    # "IN_SCOPE" | "PARTIAL" | "OUT_OF_SCOPE"
+    entity_coverage:  Optional[float]  # 0.0-100.0 — % of email entities found in project KB
+    known_entities:   list[str]        # entities matched in project catalog
+    unknown_entities: list[str]        # entities NOT found in project catalog
+    boundary_report:  Optional[dict]   # full structured boundary check result
+
     # ── Shared diagnostics ────────────────────────────────────────────────────
     error_message:  Optional[str]
     metadata:       Optional[dict]

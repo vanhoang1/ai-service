@@ -772,6 +772,17 @@ class KBGeneratorManager:
             with self._status_lock:
                 self._status.phase    = "read_only"
                 self._status.progress = 100
+            # Ensure entity catalog exists even in read-only mode
+            try:
+                from agents.knowledge_boundary import _CATALOG_PATH, build_entity_catalog
+                if not _CATALOG_PATH.exists():
+                    logger.info("[KB] Entity catalog missing — building in background")
+                    threading.Thread(
+                        target=build_entity_catalog, daemon=True,
+                        name="kb-entity-catalog",
+                    ).start()
+            except Exception as _cat_exc:
+                logger.warning("[KB] Entity catalog startup check failed: %s", _cat_exc)
             return
 
         if KB_REBUILD_ON_START and flag_exists:
@@ -1031,6 +1042,13 @@ class KBGeneratorManager:
                 len(result.errors), time.perf_counter() - t0,
             )
             logger.info("[KB] Rebuild completed: %d vectors embedded", result.chunks_embedded)
+
+            # Rebuild entity catalog for Knowledge Boundary Validator
+            try:
+                from agents.knowledge_boundary import build_entity_catalog
+                build_entity_catalog()
+            except Exception as _cat_exc:
+                logger.warning("[KB] Entity catalog build failed (non-fatal): %s", _cat_exc)
 
             # Write initialization flag — marks KB as sealed for READ ONLY mode
             self._write_flag(result)

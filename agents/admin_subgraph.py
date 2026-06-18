@@ -75,6 +75,11 @@ from langsmith import traceable
 from langgraph.graph import END, START, StateGraph
 
 from agents.state import EmailCategory, SystemState
+from agents.knowledge_boundary import (
+    build_out_of_scope_report,
+    knowledge_boundary_validator,
+    _route_after_boundary,
+)
 from llm_router import LLMRouter
 
 logger = logging.getLogger("admin_subgraph")
@@ -3629,6 +3634,10 @@ def human_review(state: SystemState) -> dict:
     Questions are specific and actionable with {question, reason, expected_answer, impact_if_answered}.
     Vague phrases are filtered. Never produces final conclusions.
     """
+    # ── OUT_OF_SCOPE early exit (Knowledge Boundary Validator routed here) ─────
+    if state.get("scope_status") == "OUT_OF_SCOPE":
+        return build_out_of_scope_report(state)
+
     t_start                = time.perf_counter()
     retry_count            = state.get("retry_count", 0)
     score                  = state.get("global_review_score", 0)
@@ -5021,6 +5030,25 @@ def agent_reporter(state: SystemState) -> dict:
     t_parse_elapsed = round(time.perf_counter() - t_parse, 3)
     elapsed         = round(time.perf_counter() - t_start, 3)
 
+    # ── Append PARTIAL boundary notice if some entities were out of scope ──────
+    scope_status     = state.get("scope_status", "IN_SCOPE")
+    unknown_entities = state.get("unknown_entities") or []
+    if scope_status == "PARTIAL" and unknown_entities:
+        coverage = state.get("entity_coverage", 0.0)
+        ignored  = ", ".join(unknown_entities)
+        final_report += (
+            f"\n\n---\n\n"
+            f"**⚠️ Knowledge Boundary Notice**\n\n"
+            f"The investigation only covers entities found inside the current project "
+            f"(entity coverage: {coverage:.0f}%).\n\n"
+            f"The following entities were **not found** in the project knowledge base "
+            f"and were **excluded** from analysis:\n\n"
+            + "\n".join(f"- **{e}**" for e in unknown_entities)
+            + f"\n\nAnalysis based on out-of-scope entities is **not permitted** "
+            f"by the knowledge boundary policy."
+        )
+        logger.info("[Reporter] Appended PARTIAL boundary notice — ignored: %s", ignored)
+
     logger.info(
         "Agent_Reporter DONE — cat=%s | report=%dch email=%dch | "
         "build=%.2fs llm=%.2fs parse=%.2fs total=%.2fs",
@@ -6136,53 +6164,67 @@ def build_admin_subgraph() -> StateGraph:
     """
     Admin Sub-Graph with category-specific pipelines.
 
+    All paths:
+        EC → KBV → (category routing or OUT_OF_SCOPE → Human_Review)
+
     feature_request:
-        EC → BA → FA → TA → GR
+        EC → KBV → BA → FA → TA → GR
         GR retry → revision_target (FA/TA/BA) → reconnects via category routing
 
     business_request:
-        EC → BA → GR
+        EC → KBV → BA → GR
         GR retry → BA → GR
 
     support_request:
-        EC → SA → TA → GR
+        EC → KBV → SA → TA → GR
         GR retry → SA → TA → GR
 
     bug_report:
-        EC → BA → SA → TA → Evidence_Collector → Root_Cause_Analyzer → GR
+        EC → KBV → BA → SA → TA → Evidence_Collector → Root_Cause_Analyzer → GR
         GR retry →
             Revision_Analyst (→ RCA) for RCA issues
             Technical_Analyst (→ EC → RCA) for code issues
             Business_Analyst (→ SA → TA → EC → RCA) for context issues
 
-    Legend: EC=Email_Classifier BA=Business_Analyst FA=Feature_Analyst
-            SA=Support_Analyst TA=Technical_Analyst GR=Global_Reviewer
+    OUT_OF_SCOPE:
+        EC → KBV → Human_Review  (immediate escalation, no analysis)
+
+    Legend: EC=Email_Classifier KBV=Knowledge_Boundary_Validator
+            BA=Business_Analyst FA=Feature_Analyst SA=Support_Analyst
+            TA=Technical_Analyst GR=Global_Reviewer
     """
     g = StateGraph(SystemState)
 
     # ── Nodes ─────────────────────────────────────────────────────────────────
-    g.add_node("Email_Classifier",    email_classifier)
-    g.add_node("Business_Analyst",    business_analyst)
-    g.add_node("Support_Analyst",     support_analyst)
-    g.add_node("Feature_Analyst",     feature_analyst)
-    g.add_node("Technical_Analyst",   technical_analyst)
-    g.add_node("Evidence_Collector",  evidence_collector)
-    g.add_node("Root_Cause_Analyzer", root_cause_analyzer)
-    g.add_node("Global_Reviewer",     global_reviewer)
-    g.add_node("Revision_Analyst",    revision_analyst)
-    g.add_node("Agent_Reporter",      agent_reporter)
-    g.add_node("Human_Review",        human_review)
+    g.add_node("Email_Classifier",             email_classifier)
+    g.add_node("Knowledge_Boundary_Validator", knowledge_boundary_validator)
+    g.add_node("Business_Analyst",             business_analyst)
+    g.add_node("Support_Analyst",              support_analyst)
+    g.add_node("Feature_Analyst",              feature_analyst)
+    g.add_node("Technical_Analyst",            technical_analyst)
+    g.add_node("Evidence_Collector",           evidence_collector)
+    g.add_node("Root_Cause_Analyzer",          root_cause_analyzer)
+    g.add_node("Global_Reviewer",              global_reviewer)
+    g.add_node("Revision_Analyst",             revision_analyst)
+    g.add_node("Agent_Reporter",               agent_reporter)
+    g.add_node("Human_Review",                 human_review)
 
     # ── START → Email_Classifier ──────────────────────────────────────────────
     g.add_edge(START, "Email_Classifier")
 
-    # ── Email_Classifier → first analysis node (by category) ─────────────────
+    # ── Email_Classifier → Knowledge_Boundary_Validator (always) ─────────────
+    g.add_edge("Email_Classifier", "Knowledge_Boundary_Validator")
+
+    # ── Knowledge_Boundary_Validator → analysis node or Human_Review ─────────
+    # OUT_OF_SCOPE  → Human_Review  (skip all analysis)
+    # IN_SCOPE/PARTIAL → same routing as former _route_after_email_classifier
     g.add_conditional_edges(
-        "Email_Classifier",
-        _route_after_email_classifier,
+        "Knowledge_Boundary_Validator",
+        _route_after_boundary,
         {
             "Business_Analyst": "Business_Analyst",
             "Support_Analyst":  "Support_Analyst",
+            "Human_Review":     "Human_Review",
         },
     )
 

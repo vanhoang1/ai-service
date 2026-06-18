@@ -208,6 +208,13 @@ def _write_result(source_path: Path, result: dict, received_at: str) -> Path:
         # ── Timing ────────────────────────────────────────────────────────────
         "timing":            timing,
 
+        # ── Knowledge Boundary ────────────────────────────────────────────────
+        "scope_status":      result.get("scope_status"),
+        "entity_coverage":   result.get("entity_coverage"),
+        "known_entities":    result.get("known_entities", []),
+        "unknown_entities":  result.get("unknown_entities", []),
+        "boundary_report":   result.get("boundary_report"),
+
         # ── Legacy fields (backward compat cho code cũ đang đọc) ──────────────
         "request_type":      result.get("request_type", "ADMIN_EMAIL"),
         "review_status":     result.get("review_status", ""),

@@ -27,6 +27,7 @@ chroma_db/
 
 # Knowledge base generated files and cache
 knowledge/cache/
+knowledge/cache/known_entities.json
 knowledge/business/
 knowledge/technical/
 knowledge/api/

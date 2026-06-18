@@ -80,7 +80,7 @@ def _render_email_investigation(mail_out_path: Path) -> None:
         unsafe_allow_html=True,
     )
 
-    et = st.tabs(["📊 Overview", "⏱ Investigation Log", "📋 Technical Report", "📧 Email Draft"])
+    et = st.tabs(["📊 Overview", "🛡️ Knowledge Boundary", "⏱ Investigation Log", "📋 Technical Report", "📧 Email Draft"])
 
     # ── Overview ──────────────────────────────────────────────────────────────
     with et[0]:
@@ -111,8 +111,140 @@ def _render_email_investigation(mail_out_path: Path) -> None:
                     if k.endswith("_elapsed_s") or k.endswith("_score"):
                         st.markdown(f"- `{k}`: **{v}**")
 
-    # ── Investigation Log ─────────────────────────────────────────────────────
+    # ── Knowledge Boundary ────────────────────────────────────────────────────
     with et[1]:
+        scope_status     = out.get("scope_status")
+        entity_coverage  = out.get("entity_coverage")
+        known_ents       = out.get("known_entities",   []) or []
+        unknown_ents     = out.get("unknown_entities", []) or []
+        boundary_report  = out.get("boundary_report")  or {}
+
+        if scope_status is None:
+            st.info("Knowledge Boundary data not available — requires app version with boundary validator.")
+        else:
+            # ── Status badge ──────────────────────────────────────────────────
+            _SCOPE_CFG = {
+                "IN_SCOPE":     ("#22c55e", "✅", "IN SCOPE",      "Tất cả entities nằm trong project."),
+                "PARTIAL":      ("#f97316", "⚠️", "PARTIAL SCOPE", "Một số entities ngoài phạm vi project."),
+                "OUT_OF_SCOPE": ("#ef4444", "🚫", "OUT OF SCOPE",  "Hầu hết entities không có trong project KB."),
+            }
+            s_col, s_icon, s_label, s_desc = _SCOPE_CFG.get(
+                scope_status, ("#94a3b8", "ℹ️", scope_status, "")
+            )
+            cov_display = f"{entity_coverage:.0f}%" if entity_coverage is not None else "—"
+
+            st.markdown(
+                f'<div style="background:{s_col}14;border:1px solid {s_col}50;'
+                f'border-left:4px solid {s_col};border-radius:8px;'
+                f'padding:12px 20px;margin-bottom:16px;'
+                f'display:flex;justify-content:space-between;align-items:center">'
+                f'  <div>'
+                f'    <span style="color:{s_col};font-size:11px;font-family:monospace;'
+                f'                 text-transform:uppercase;letter-spacing:.08em;font-weight:700">'
+                f'      {s_icon} {s_label}</span>'
+                f'    <div style="color:#94a3b8;font-size:12px;margin-top:4px">{s_desc}</div>'
+                f'  </div>'
+                f'  <div style="text-align:right">'
+                f'    <div style="color:{s_col};font-size:28px;font-weight:900;'
+                f'                font-family:monospace;line-height:1">{cov_display}</div>'
+                f'    <div style="color:#64748b;font-size:10px;font-family:monospace">'
+                f'      ENTITY COVERAGE</div>'
+                f'  </div>'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+
+            # ── Entity table ──────────────────────────────────────────────────
+            col_known, col_unknown = st.columns(2)
+            with col_known:
+                st.markdown(
+                    f'<div style="background:#22c55e10;border:1px solid #22c55e30;'
+                    f'border-radius:8px;padding:12px 16px">'
+                    f'<div style="color:#22c55e;font-size:11px;font-weight:700;'
+                    f'text-transform:uppercase;letter-spacing:.06em;margin-bottom:8px">'
+                    f'Known Entities ({len(known_ents)})</div>',
+                    unsafe_allow_html=True,
+                )
+                if known_ents:
+                    for e in known_ents:
+                        st.markdown(
+                            f'<div style="color:#86efac;font-size:12px;'
+                            f'font-family:monospace;padding:2px 0">✓ {e}</div>',
+                            unsafe_allow_html=True,
+                        )
+                else:
+                    st.markdown(
+                        '<div style="color:#64748b;font-size:12px">—</div>',
+                        unsafe_allow_html=True,
+                    )
+                st.markdown('</div>', unsafe_allow_html=True)
+
+            with col_unknown:
+                st.markdown(
+                    f'<div style="background:#ef444410;border:1px solid #ef444430;'
+                    f'border-radius:8px;padding:12px 16px">'
+                    f'<div style="color:#ef4444;font-size:11px;font-weight:700;'
+                    f'text-transform:uppercase;letter-spacing:.06em;margin-bottom:8px">'
+                    f'Unknown Entities ({len(unknown_ents)})</div>',
+                    unsafe_allow_html=True,
+                )
+                if unknown_ents:
+                    for e in unknown_ents:
+                        st.markdown(
+                            f'<div style="color:#fca5a5;font-size:12px;'
+                            f'font-family:monospace;padding:2px 0">✗ {e}</div>',
+                            unsafe_allow_html=True,
+                        )
+                else:
+                    st.markdown(
+                        '<div style="color:#64748b;font-size:12px">—</div>',
+                        unsafe_allow_html=True,
+                    )
+                st.markdown('</div>', unsafe_allow_html=True)
+
+            # ── Breakdown by entity group ──────────────────────────────────────
+            breakdown = boundary_report.get("entity_breakdown", {})
+            if breakdown:
+                st.markdown("---")
+                st.markdown("**Entity Breakdown by Group**")
+                for group, data in breakdown.items():
+                    found   = data.get("found",   [])
+                    missing = data.get("missing", [])
+                    if found or missing:
+                        with st.expander(f"{group.title()} — {len(found)} found / {len(missing)} missing"):
+                            if found:
+                                st.markdown(
+                                    "**Found:** " + " · ".join(
+                                        f'`{e}`' for e in found
+                                    )
+                                )
+                            if missing:
+                                st.markdown(
+                                    "**Missing:** " + " · ".join(
+                                        f'`{e}`' for e in missing
+                                    )
+                                )
+
+            # ── Note ──────────────────────────────────────────────────────────
+            note = boundary_report.get("note")
+            if note:
+                st.info(note)
+
+            # ── Confidence cap info ────────────────────────────────────────────
+            cap = boundary_report.get("confidence_cap")
+            if cap is not None and scope_status == "PARTIAL":
+                st.warning(
+                    f"**Confidence Cap:** {cap:.0f}% — downstream analysis "
+                    f"confidence is capped due to partial entity coverage."
+                )
+            elif scope_status == "OUT_OF_SCOPE":
+                st.error(
+                    "**Workflow Terminated** — investigation halted to prevent "
+                    "hallucinated analysis. Upload relevant documentation and re-submit."
+                )
+
+    # ── Investigation Log ─────────────────────────────────────────────────────
+    with et[2]:
         logs = out.get("investigation_logs", [])
         if logs:
             st.markdown(f"**{len(logs)} log entries** từ pipeline xử lý email:")
@@ -129,6 +261,7 @@ def _render_email_investigation(mail_out_path: Path) -> None:
                 "[Root_Cause]":       "#e879f9",
                 "[Evidence]":         "#22d3ee",
                 "[Technical]":        "#4ade80",
+                "[Boundary]":         "#f59e0b",
             }
             for i, log in enumerate(logs, 1):
                 agent = next((k for k in _AGENT_C if log.startswith(k)), None)
@@ -145,7 +278,7 @@ def _render_email_investigation(mail_out_path: Path) -> None:
             st.info("Không có investigation logs trong file này.")
 
     # ── Technical Report ──────────────────────────────────────────────────────
-    with et[2]:
+    with et[3]:
         hrp        = out.get("human_review_package")
         report_txt = out.get("technical_report") or ""
 
@@ -533,7 +666,7 @@ def _render_email_investigation(mail_out_path: Path) -> None:
             st.warning("Technical report trống.")
 
     # ── Email Draft ───────────────────────────────────────────────────────────
-    with et[3]:
+    with et[4]:
         draft_txt = out.get("email_draft") or ""
         if draft_txt:
             st.markdown(
