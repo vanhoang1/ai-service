@@ -26,7 +26,7 @@ from dashboard_test.services.health_client import check_startup_health
 from dashboard_test.components.styles import BASE_CSS
 import dashboard_test.tabs.mail_workspace     as _p_mail
 import dashboard_test.tabs.email_investigation as _p_inv
-import dashboard_test.tabs.test_control        as _p_test
+import dashboard_test.tabs.test_center         as _p_test
 import dashboard_test.tabs.system_health       as _p_health
 import dashboard_test.tabs.architecture        as _p_arch
 import dashboard_test.tabs.kb_management       as _p_kb
@@ -73,7 +73,7 @@ st.caption(f"AI Service: `{AI_API_URL}` · Work: `{WORK_DIR}` · Test: `{TEST_DI
 tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
     "📨  Mail Workspace",
     "🔍  Email Investigation",
-    "🧪  Test Control",
+    "🧪  AI Testing Center",
     "🔌  System Health  &  Provider",
     "🏛️  Architecture Analysis",
     "📚  Knowledge Base",
