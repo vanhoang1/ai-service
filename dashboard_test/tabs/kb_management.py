@@ -91,6 +91,7 @@ def _render_overview() -> None:
 
     if col_refresh.button("🔄 Refresh", key="kb_overview_refresh"):
         st.session_state.pop("kb_status_cache", None)
+        st.session_state.pop("kb_health_cache", None)
         st.session_state.pop("kb_rebuild_polling", None)
 
     status = st.session_state.get("kb_status_cache") or get_status()
@@ -109,11 +110,68 @@ def _render_overview() -> None:
             f'{"⏳ INDEXING IN PROGRESS" if indexing else "✅ READY"}</span></div>',
             unsafe_allow_html=True,
         )
+
+        # ── Row 1: Logical Data ────────────────────────────────────────────────
+        logical = status.get("logical") or {}
+        st.markdown(
+            '<div style="color:#64748b;font-size:10px;font-family:monospace;'
+            'text-transform:uppercase;letter-spacing:.08em;margin-bottom:4px">'
+            'Logical Data</div>',
+            unsafe_allow_html=True,
+        )
         c1, c2, c3, c4 = st.columns(4)
-        c1.metric("📄 Documents", status.get("documents", 0))
-        c2.metric("🧩 Chunks",    f'{status.get("chunks", 0):,}')
-        c3.metric("🔢 Vectors",   f'{status.get("vectors", 0):,}')
-        c4.metric("💾 KB Size",   _fmt_size(status.get("size_bytes", 0)))
+        c1.metric("📄 Documents",   logical.get("documents", status.get("documents", 0)))
+        c2.metric("🧩 Chunks",      f'{logical.get("chunks", status.get("chunks", 0)):,}')
+        c3.metric("🔢 Vectors",     f'{logical.get("vectors", status.get("vectors", 0)):,}')
+        c4.metric("🗂 Collections", logical.get("collections", 3))
+
+        # ── Row 2: Physical Storage ───────────────────────────────────────────
+        physical = status.get("physical") or {}
+        st.markdown(
+            '<div style="color:#64748b;font-size:10px;font-family:monospace;'
+            'text-transform:uppercase;letter-spacing:.08em;margin:10px 0 4px">'
+            'Physical Storage</div>',
+            unsafe_allow_html=True,
+        )
+        p1, p2, p3, p4 = st.columns(4)
+        p1.metric("🗄 SQLite",     f'{physical.get("sqlite_mb", 0):.2f} MB')
+        p2.metric("📦 Index",      f'{physical.get("index_mb", 0):.2f} MB')
+        p3.metric("📂 Documents",  f'{physical.get("documents_mb", 0):.2f} MB')
+        p4.metric("💾 Total",      f'{physical.get("total_mb", 0):.2f} MB')
+
+        # ── Mini-Consistency Status ────────────────────────────────────────────
+        health = st.session_state.get("kb_health_cache") or get_health()
+        if not health.get("_error"):
+            st.session_state["kb_health_cache"] = health
+        checks = (health.get("checks") or []) if not health.get("_error") else []
+        if checks:
+            st.markdown("---")
+            consistency = health.get("consistency", "ok")
+            con_color   = {"ok": "#22c55e", "warning": "#f59e0b", "error": "#ef4444"}.get(
+                consistency, "#94a3b8"
+            )
+            con_icon    = {"ok": "✅", "warning": "⚠️", "error": "❌"}.get(consistency, "?")
+            st.markdown(
+                f'<div style="margin-bottom:8px">'
+                f'<span style="color:{con_color};font-weight:700;font-size:13px">'
+                f'{con_icon} Consistency: {consistency.upper()}</span></div>',
+                unsafe_allow_html=True,
+            )
+            _s_icon = {"PASS": "✓", "WARNING": "⚠", "FAIL": "✗"}
+            _s_col  = {"PASS": "#22c55e", "WARNING": "#f59e0b", "FAIL": "#ef4444"}
+            cols = st.columns(5)
+            for i, check in enumerate(checks):
+                icon  = _s_icon.get(check["status"], "?")
+                color = _s_col.get(check["status"], "#94a3b8")
+                cols[i % 5].markdown(
+                    f'<div style="background:#0f172a;border:1px solid {color}44;'
+                    f'border-radius:6px;padding:5px 8px;margin-bottom:4px;'
+                    f'border-left:3px solid {color}">'
+                    f'<span style="color:{color};font-weight:700">{icon}</span> '
+                    f'<span style="color:#e2e8f0;font-size:11px">{check["name"]}</span>'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
 
         st.markdown("---")
         col_l, col_r = st.columns(2)
@@ -465,57 +523,126 @@ def _render_health() -> None:
         return
 
     storage = health.get("storage") or {}
-    counts  = health.get("counts") or {}
     colls   = health.get("collections") or {}
 
-    # Storage paths
+    # ── Overall status banner ──────────────────────────────────────────────────
+    overall     = health.get("status", "healthy")
+    consistency = health.get("consistency", "ok")
+    ov_color    = {"healthy": "#22c55e", "degraded": "#f59e0b", "critical": "#ef4444"}.get(overall, "#94a3b8")
+    con_color   = {"ok": "#22c55e", "warning": "#f59e0b", "error": "#ef4444"}.get(consistency, "#94a3b8")
+    ov_icon     = {"healthy": "✅", "degraded": "⚠️", "critical": "❌"}.get(overall, "?")
+    st.markdown(
+        f'<div style="background:{ov_color}14;border:1px solid {ov_color}44;'
+        f'border-left:4px solid {ov_color};border-radius:8px;padding:8px 18px;margin-bottom:12px">'
+        f'<span style="color:{ov_color};font-size:13px;font-weight:700">'
+        f'{ov_icon} Status: {overall.upper()}</span>'
+        f'&nbsp;&nbsp;'
+        f'<span style="color:{con_color};font-size:11px;font-family:monospace">'
+        f'consistency: {consistency.upper()}</span>'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
+
+    # ── Consistency Checks panel ───────────────────────────────────────────────
+    checks = health.get("checks") or []
+    if checks:
+        st.markdown("**Consistency Checks**")
+        _s_icon = {"PASS": "✓", "WARNING": "⚠", "FAIL": "✗"}
+        _s_col  = {"PASS": "#22c55e", "WARNING": "#f59e0b", "FAIL": "#ef4444"}
+        for check in checks:
+            icon   = _s_icon.get(check["status"], "?")
+            color  = _s_col.get(check["status"], "#94a3b8")
+            detail = check.get("detail", "")
+            st.markdown(
+                f'<div style="background:#0f172a;border:1px solid #1e293b;'
+                f'border-radius:6px;padding:8px 14px;margin-bottom:4px;'
+                f'display:flex;align-items:flex-start;gap:10px">'
+                f'<span style="color:{color};font-weight:700;font-size:16px;min-width:20px">{icon}</span>'
+                f'<div>'
+                f'<span style="color:#e2e8f0;font-weight:600;font-size:13px">{check["name"]}</span>'
+                + (
+                    f'<br><span style="color:#94a3b8;font-size:11px;font-family:monospace">'
+                    f'{detail}</span>'
+                    if detail else ""
+                )
+                + f'</div></div>',
+                unsafe_allow_html=True,
+            )
+        if health.get("free_pages", 0) > 0:
+            st.caption(f"SQLite free pages: {health['free_pages']} — run VACUUM to reclaim space")
+
+    st.markdown("---")
+
+    # ── Storage Breakdown table ────────────────────────────────────────────────
+    st.markdown("**Storage Breakdown**")
+    st.markdown(
+        '<div style="display:grid;grid-template-columns:1fr 120px;'
+        'border-bottom:1px solid #1e293b;padding:4px 14px;margin-bottom:4px">'
+        '<span style="color:#64748b;font-size:11px;font-weight:700;'
+        'text-transform:uppercase">Category</span>'
+        '<span style="color:#64748b;font-size:11px;font-weight:700;'
+        'text-transform:uppercase;text-align:right">Size (MB)</span>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+    breakdown_rows = [
+        ("SQLite (meta DB)",  storage.get("sqlite_mb",    0)),
+        ("ChromaDB Index",    storage.get("index_mb",     0)),
+        ("Uploaded Docs",     storage.get("documents_mb", 0)),
+        ("Metadata / Cache",  storage.get("metadata_mb",  0)),
+        ("Generated Docs",    storage.get("generated_mb", 0)),
+    ]
+    total_mb = storage.get("total_mb", 0)
+    for label, mb in breakdown_rows:
+        st.markdown(
+            f'<div style="display:grid;grid-template-columns:1fr 120px;'
+            f'background:#0f172a;border-radius:4px;padding:5px 14px;margin-bottom:2px">'
+            f'<span style="color:#e2e8f0;font-size:12px">{label}</span>'
+            f'<span style="color:#94a3b8;font-size:12px;font-family:monospace;'
+            f'text-align:right">{mb:.2f}</span>'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
+    st.markdown(
+        f'<div style="display:grid;grid-template-columns:1fr 120px;'
+        f'background:#1e293b;border-radius:4px;padding:5px 14px;margin-bottom:2px">'
+        f'<span style="color:#e2e8f0;font-size:12px;font-weight:700">Total</span>'
+        f'<span style="color:#60a5fa;font-size:12px;font-family:monospace;'
+        f'font-weight:700;text-align:right">{total_mb:.2f}</span>'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
+    free_sz = health.get("free_space_bytes", 0)
+    if free_sz:
+        delta_txt = " ⚠️ Low" if free_sz < 1024 ** 3 else ""
+        st.caption(f"Free disk space: {_fmt_size(free_sz)}{delta_txt}")
+
+    st.markdown("---")
+
+    # ── Storage Paths ──────────────────────────────────────────────────────────
     st.markdown("**Storage Paths**")
-    paths = {
-        "ChromaDB (vectors)":    storage.get("chroma_path", "—"),
-        "Uploaded documents":    storage.get("uploads_path", "—"),
-        "Generated markdown":    storage.get("document_root", "—"),
-    }
-    for label, path in paths.items():
+    path_data = health.get("paths") or {}
+    for label, key in [
+        ("ChromaDB (vectors)",   "chroma_path"),
+        ("Uploaded documents",   "uploads_path"),
+        ("Generated markdown",   "document_root"),
+        ("Meta DB (SQLite)",     "meta_db_path"),
+    ]:
+        path = path_data.get(key, "—")
         st.markdown(
             f'<div style="background:#0f172a;border-left:3px solid #334155;'
             f'border-radius:4px;padding:6px 12px;margin-bottom:4px;'
             f'display:flex;justify-content:space-between;align-items:center">'
             f'  <span style="color:#94a3b8;font-size:11px;min-width:160px">{label}</span>'
-            f'  <span style="color:#60a5fa;font-family:monospace;font-size:12px;word-break:break-all">'
-            f'    {path}</span>'
+            f'  <span style="color:#60a5fa;font-family:monospace;font-size:12px;'
+            f'word-break:break-all">{path}</span>'
             f'</div>',
             unsafe_allow_html=True,
         )
 
     st.markdown("---")
 
-    # Size + space metrics
-    total_sz  = storage.get("total_size_bytes", 0)
-    free_sz   = storage.get("free_space_bytes", 0)
-    chroma_sz = storage.get("chroma_size_bytes", 0)
-    up_sz     = storage.get("uploads_size_bytes", 0)
-    gen_sz    = storage.get("generated_size_bytes", 0)
-
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Total KB Size",    _fmt_size(total_sz))
-    m2.metric("Free Disk Space",  _fmt_size(free_sz),
-              delta=None if free_sz > 1024**3 else "⚠️ Low",
-              delta_color="off")
-    m3.metric("ChromaDB Size",    _fmt_size(chroma_sz))
-    m4.metric("Generated Docs",   _fmt_size(gen_sz))
-
-    st.markdown("---")
-
-    # Document counts
-    n1, n2, n3, n4 = st.columns(4)
-    n1.metric("Documents",    counts.get("documents", 0))
-    n2.metric("Generated MD", counts.get("generated_md", 0))
-    n3.metric("Chunks",       f'{counts.get("chunks", 0):,}')
-    n4.metric("Vectors",      f'{counts.get("vectors", 0):,}')
-
-    st.markdown("---")
-
-    # Collections
+    # ── Collections + Embedding Model ─────────────────────────────────────────
     col_l, col_r = st.columns(2)
     with col_l:
         st.markdown("**ChromaDB Collections**")
@@ -643,7 +770,7 @@ def _render_storage_config() -> None:
     )
 
     health   = st.session_state.get("kb_health_cache") or get_health()
-    cur_path = (health.get("storage") or {}).get("chroma_path", "—")
+    cur_path = (health.get("paths") or {}).get("chroma_path", "—")
     st.markdown(
         f'<div style="background:#0f172a;border-left:4px solid #60a5fa;'
         f'border-radius:6px;padding:8px 16px;margin-bottom:10px">'

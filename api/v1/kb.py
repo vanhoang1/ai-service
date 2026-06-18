@@ -311,20 +311,59 @@ def _chroma_size_bytes() -> int:
 # ── GET /kb/status ────────────────────────────────────────────────────────────
 @router.get("/status")
 async def kb_status():
+    """
+    Lightweight KB status. Separates logical data from physical storage.
+    No consistency checks — use GET /health for full consistency report.
+    """
+    from kb_consistency import resolve_kb_paths, _dir_size, _file_size
+
     db_stats     = meta.get_stats()
     chroma_stats = _chroma_stats()
-    size_bytes   = _chroma_size_bytes()
     indexing     = meta.is_indexing()
+    paths        = resolve_kb_paths()
+
+    doc_count   = db_stats.get("total_documents", 0) or 0
+    chunk_count = db_stats.get("total_chunks", 0) or 0
+    vec_count   = chroma_stats["total"]
+
+    sqlite_bytes  = _file_size(paths["meta_db"])
+    index_bytes   = _dir_size(paths["chroma_base"])
+    uploads_bytes = _dir_size(paths["uploads_dir"])
+    meta_bytes    = _dir_size(paths["document_root"] / "cache")
+    total_bytes   = sqlite_bytes + index_bytes + uploads_bytes + meta_bytes
+
     return {
-        "status":           "INDEXING" if indexing else "READY",
-        "indexing_active":  indexing,
-        "documents":        db_stats.get("total_documents", 0) or 0,
-        "chunks":           chroma_stats["total"],
-        "vectors":          chroma_stats["total"],
-        "size_bytes":       size_bytes,
-        "size_gb":          round(size_bytes / (1024**3), 3),
-        "last_updated":     db_stats.get("last_updated"),
-        "collections":      chroma_stats,
+        "status":          "INDEXING" if indexing else "READY",
+        "indexing_active": indexing,
+        # Logical data (what KB contains)
+        "documents":       doc_count,
+        "chunks":          chunk_count,
+        "vectors":         vec_count,
+        "logical": {
+            "documents":       doc_count,
+            "chunks":          chunk_count,
+            "vectors":         vec_count,
+            "collections":     3,
+            "embedding_model": os.getenv("LLM_EMBEDDING_MODEL", "bge-m3"),
+        },
+        # Physical storage (what disk holds)
+        "physical": {
+            "sqlite_bytes":    sqlite_bytes,
+            "index_bytes":     index_bytes,
+            "documents_bytes": uploads_bytes,
+            "metadata_bytes":  meta_bytes,
+            "total_bytes":     total_bytes,
+            "sqlite_mb":       round(sqlite_bytes  / (1024**2), 2),
+            "index_mb":        round(index_bytes   / (1024**2), 2),
+            "documents_mb":    round(uploads_bytes / (1024**2), 2),
+            "metadata_mb":     round(meta_bytes    / (1024**2), 2),
+            "total_mb":        round(total_bytes   / (1024**2), 2),
+        },
+        # Legacy fields (backward compat)
+        "size_bytes":      total_bytes,
+        "size_gb":         round(total_bytes / (1024**3), 3),
+        "last_updated":    db_stats.get("last_updated"),
+        "collections":     chroma_stats,
         "doc_status": {
             "ready":      db_stats.get("ready_count", 0) or 0,
             "processing": db_stats.get("processing_count", 0) or 0,
@@ -629,10 +668,31 @@ async def kb_reset(req: ResetRequest):
 
     meta.log_action("RESET", details=str(details))
 
+    # ── 6. Post-reset verification ────────────────────────────────────────────
+    from kb_consistency import run_consistency_check
+    verify  = run_consistency_check()
+    warnings = [
+        f"{c['name']}: {c['detail']}"
+        for c in verify["checks"]
+        if c["status"] in ("WARNING", "FAIL") and c["detail"]
+    ]
+    if verify["storage"].get("index_bytes", 0) > 0:
+        warnings.append(
+            f"Old index storage still exists "
+            f"({verify['storage'].get('index_mb', 0):.1f} MB) — run Rebuild to reclaim"
+        )
+
     return {
         "reset":    True,
         "message":  "Knowledge Base completely wiped",
         "details":  details,
+        "verified": {
+            "documents":  verify["documents"],
+            "chunks":     verify["chunks"],
+            "vectors":    verify["vectors"],
+            "consistency": verify["consistency"],
+        },
+        "warnings": warnings,
     }
 
 
@@ -704,30 +764,33 @@ _KB_CONFIG_KEYS = [
 # ── GET /kb/health ────────────────────────────────────────────────────────────
 @router.get("/health")
 async def kb_health():
-    """Detailed KB health: storage paths, sizes, embedding model, build info."""
-    from vector_store import CHROMA_BASE_PATH
+    """
+    Full KB health report: consistency checks, storage breakdown, build info.
 
-    doc_root        = Path(os.getenv("DOCUMENT_ROOT",
-                      str(Path(__file__).parent.parent.parent / "knowledge"))).resolve()
-    chroma_path     = CHROMA_BASE_PATH
-    uploads_path    = UPLOADS_DIR
-    embedding_model = os.getenv("LLM_EMBEDDING_MODEL", "bge-m3")
-    embedding_prov  = os.getenv("LLM_EMBEDDING_PROVIDER", "ollama")
+    Response schema:
+      status       — "healthy" | "degraded" | "critical"
+      consistency  — "ok" | "warning" | "error"
+      documents    — SQLite ready-doc count
+      chunks       — SQLite chunk count (user uploads only)
+      vectors      — ChromaDB total vector count (all sources)
+      collections  — number of accessible ChromaDB collections
+      vector_counts — per-collection vector counts
+      storage       — logical storage breakdown in MB
+      checks        — list of {name, status, detail} per rule
+      paths         — resolved KB paths (from env, not hardcoded)
+      embedding_*   — active embedding model/provider
+      is_initialized, last_build_time, kb_generator
+    """
+    from kb_consistency import run_consistency_check, resolve_kb_paths
 
-    chroma_bytes  = _dir_size(chroma_path)
-    uploads_bytes = _dir_size(uploads_path)
-    docs_bytes    = _dir_size(doc_root)
+    report    = run_consistency_check()
+    kb_paths  = resolve_kb_paths()
 
-    generated_md = 0
-    for subdir in ("business", "technical", "api", "database",
-                   "workflows", "architecture", "generated"):
-        d = doc_root / subdir
-        if d.is_dir():
-            generated_md += sum(1 for _ in d.rglob("*.md"))
-
-    flag        = doc_root / "cache" / "kb_initialized.flag"
-    last_build  = None
-    is_init     = flag.exists()
+    # Build info from kb_initialized.flag
+    doc_root   = kb_paths["document_root"]
+    flag       = doc_root / "cache" / "kb_initialized.flag"
+    last_build = None
+    is_init    = flag.exists()
     if is_init:
         try:
             import json as _json
@@ -736,6 +799,7 @@ async def kb_health():
         except Exception:
             last_build = flag.stat().st_mtime
 
+    # KB generator live status
     kb_gen: dict = {}
     try:
         from kb_generator import get_kb_generator
@@ -743,32 +807,41 @@ async def kb_health():
     except Exception:
         pass
 
-    cs = _chroma_stats()
-    db = meta.get_stats()
+    # Generated markdown file count
+    generated_md = sum(
+        1 for sub in ("business", "technical", "api", "database",
+                      "workflows", "architecture", "generated")
+        for _ in (doc_root / sub).rglob("*.md")
+        if (doc_root / sub).is_dir()
+    )
 
     return {
-        "storage": {
-            "chroma_path":          str(chroma_path),
-            "uploads_path":         str(uploads_path),
-            "document_root":        str(doc_root),
-            "chroma_size_bytes":    chroma_bytes,
-            "uploads_size_bytes":   uploads_bytes,
-            "generated_size_bytes": docs_bytes,
-            "total_size_bytes":     chroma_bytes + uploads_bytes + docs_bytes,
-            "free_space_bytes":     _free_space(chroma_path),
+        **report,
+        # Augmented fields not included in consistency report
+        "paths": {
+            "chroma_path":   str(kb_paths["chroma_base"]),
+            "uploads_path":  str(kb_paths["uploads_dir"]),
+            "document_root": str(doc_root),
+            "meta_db_path":  str(kb_paths["meta_db"]),
         },
+        "embedding_model":    os.getenv("LLM_EMBEDDING_MODEL",    "bge-m3"),
+        "embedding_provider": os.getenv("LLM_EMBEDDING_PROVIDER", "ollama"),
+        "is_initialized":     is_init,
+        "last_build_time":    last_build,
+        "kb_generator":       kb_gen,
+        "generated_md_count": generated_md,
+        "free_space_bytes":   _free_space(kb_paths["chroma_base"]),
+        # Legacy compat: old Dashboard reads health.counts and health.collections
         "counts": {
-            "documents":     db.get("total_documents", 0) or 0,
-            "generated_md":  generated_md,
-            "chunks":        cs["total"],
-            "vectors":       cs["total"],
+            "documents":    report["documents"],
+            "chunks":       report["chunks"],
+            "vectors":      report["vectors"],
+            "generated_md": generated_md,
         },
-        "collections":      cs,
-        "embedding_model":  embedding_model,
-        "embedding_provider": embedding_prov,
-        "last_build_time":  last_build,
-        "is_initialized":   is_init,
-        "kb_generator":     kb_gen,
+        "collections": {
+            **report["vector_counts"],
+            "total": report["vectors"],
+        },
     }
 
 
@@ -1204,10 +1277,26 @@ async def kb_delete_all(req: DeleteAllRequest):
 
     n_docs = meta.delete_all_documents()
     meta.log_action("DELETE_ALL", details=f"collections={cleared_collections},documents={n_docs}")
+
+    # ── Verify ────────────────────────────────────────────────────────────────
+    from kb_consistency import run_consistency_check
+    verify   = run_consistency_check()
+    warnings = [
+        f"{c['name']}: {c['detail']}"
+        for c in verify["checks"]
+        if c["status"] in ("WARNING", "FAIL") and c["detail"]
+    ]
+
     return {
         "deleted":             True,
         "collections_cleared": cleared_collections,
         "documents_removed":   n_docs,
+        "verified": {
+            "documents":   verify["documents"],
+            "vectors":     verify["vectors"],
+            "consistency": verify["consistency"],
+        },
+        "warnings": warnings,
         "note": "Generated KB docs and cache were NOT removed. Use DELETE /reset to wipe everything.",
     }
 
