@@ -3335,20 +3335,6 @@ def _hr_build_questions(
     feature_sum = (state.get("feature_summary") or "")[:80]
     affected    = state.get("affected_modules") or []
 
-    # Build a business-topic label that NEVER uses email_category.
-    # Priority: feature_summary → entity_query_terms → handler_output snippet → safe fallback.
-    def _topic_label(max_entities: int = 3) -> str:
-        if feature_sum:
-            return feature_sum
-        ent = state.get("entity_query_terms") or []
-        if ent:
-            return ", ".join(ent[:max_entities])
-        # last resort: derive a short phrase from handler_output or raw_email
-        _ho = (state.get("handler_output") or "").strip()
-        if _ho:
-            return _ho[:60].rstrip(" ,;.") + "..."
-        return "nghiệp vụ đang điều tra"
-
     # Rule #1 / #7: missing_module_info question is suppressed when KB has module data
     # OR when auto_continue is True (ev_coverage >= 60% + source code + arch in KB)
     if "missing_module_info" in failure_categories and not auto_continue:
@@ -3356,7 +3342,10 @@ def _hr_build_questions(
         if kb_mods:
             # Rule #1 GOOD pattern: state what AI already knows, ask only for corrections
             mod_list = ", ".join(f"`{m}`" for m in kb_mods[:5])
-            topic    = _topic_label()
+            entity_terms = state.get("entity_query_terms") or []
+            topic    = feature_sum if feature_sum else (
+                entity_terms[0] if entity_terms else "vấn đề đang điều tra"
+            )
             _add_q(
                 question=(
                     f"KB analysis xác định các module liên quan đến '{topic}': {mod_list}. "
@@ -3378,7 +3367,10 @@ def _hr_build_questions(
             )
         else:
             # KB has nothing — allowed to ask, per Rule #2
-            topic = _topic_label()
+            entity_terms = state.get("entity_query_terms") or []
+            topic = feature_sum if feature_sum else (
+                entity_terms[0] if entity_terms else "vấn đề đang điều tra"
+            )
             _add_q(
                 question=(
                     f"Danh sách module / service trong Gift-Shop chịu trách nhiệm xử lý '{topic}'? "
@@ -3493,7 +3485,7 @@ def _hr_build_questions(
 
     # Rule #7: suppress architecture question if KB has arch data or auto_continue
     if "architecture_unknown" in failure_categories and not auto_continue:
-        feature_area  = _topic_label()   # NEVER use email_category as feature name
+        feature_area  = feature_sum or f"tính năng loại {cat}"
         tc_conf       = _ir_parse_confidence(tech_analysis.get("confidence", 0))
         kb_arch_summ  = kb_resolved.get("kb_arch_summary", "")
         if kb_arch_summ:
