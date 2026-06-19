@@ -363,10 +363,13 @@ body {
 .wf-node {
   display: flex; flex-direction: column; align-items: center;
   cursor: pointer; user-select: none; flex-shrink: 0; width: 68px;
+}
+/* Hover lifts only the icon — arrow container is a sibling so it never shifts */
+.wf-node:hover .nc-wrap { transform: translateY(-2px); }
+.nc-wrap {
+  position: relative; width: 50px; height: 50px; flex-shrink: 0;
   transition: transform .18s ease;
 }
-.wf-node:hover { transform: translateY(-2px); }
-.nc-wrap { position: relative; width: 50px; height: 50px; }
 .nc {
   width: 50px; height: 50px; border-radius: 50%;
   border: 2px solid #30363d; background: #161b22;
@@ -419,6 +422,7 @@ body {
 .nl {
   margin-top: 4px; font-size: 9px; font-weight: 500;
   text-align: center; color: #484f58; line-height: 1.3; max-width: 66px;
+  height: 24px; overflow: hidden;   /* fixed 2-line height — NodeContainer stays uniform */
 }
 .wf-node.running  .nl { color: #f59e0b; font-weight: 700; }
 .wf-node.completed .nl { color: #3fb950; }
@@ -430,9 +434,18 @@ body {
 .nsfill { height: 100%; background: #f59e0b; border-radius: 1px; transition: width .5s ease; }
 .wf-node.completed .nsfill { background: #3fb950; }
 
-/* ── Edge ──────────────────────────────────────────────────────────────── */
+/* ── Arrow wrapper — height = icon height so the line centers with icon ─── */
+.wf-arrow {
+  height: 50px;          /* matches nc-wrap exactly */
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* ── Edge (the horizontal line + arrowhead) ─────────────────────────────── */
 .wf-edge {
-  width: 24px; height: 2px; margin-bottom: 31px; flex-shrink: 0;
+  width: 24px; height: 2px;
   background: #21262d; position: relative; overflow: visible;
   transition: background .35s ease;
 }
@@ -570,11 +583,14 @@ let runTs   = null;
       '</div>';
     row.appendChild(nd);
     if (i < NODE_ORDER.length - 1) {
+      const arrow = document.createElement('div');
+      arrow.className = 'wf-arrow';
       const e = document.createElement('div');
       e.id = 'e-' + id;
       e.className = 'wf-edge';
       e.innerHTML = '<div class="edge-dot"></div>';
-      row.appendChild(e);
+      arrow.appendChild(e);
+      row.appendChild(arrow);
     }
   });
 })();
