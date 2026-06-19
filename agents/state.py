@@ -180,6 +180,13 @@ class SystemState(TypedDict, total=False):
     mapping_confidence:   Optional[float]  # 0.0-1.0
     boundary_reason:      Optional[str]    # explanation for mapping decision
 
+    # ── Issue Entity Extraction ───────────────────────────────────────────────
+    issue_entities:       Optional[dict]   # {system, business_object, tracking_number, ...}
+    entity_query_terms:   list[str]        # flattened entity terms for KB queries
+
+    # ── Consistency Validation ────────────────────────────────────────────────
+    consistency_report:   Optional[dict]   # {passed, contradictions, details}
+
     # ── Shared diagnostics ────────────────────────────────────────────────────
     error_message:  Optional[str]
     metadata:       Optional[dict]

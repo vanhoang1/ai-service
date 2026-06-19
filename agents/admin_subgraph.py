@@ -7,6 +7,10 @@ Topology:
                              ▼
                      Email_Classifier          ← heuristic + LLM, phân loại email
                              │
+                    Issue_Entity_Extractor     ← extract entities for KB-driven queries
+                             │
+                  Knowledge_Boundary_Validator ← scope / repository check
+                             │
               ┌──────────────┼───────────────────────┐──────────────┐
               ▼              ▼                        ▼              ▼
         Feature_Analyst  Agent_Investigator  Support_Handler  Business_Analyst
@@ -22,7 +26,10 @@ Topology:
                                        │                      consistency
                           ┌────────────┴────────────┐
                           ▼ approved+score≥80        ▼ rejected (max 1 retry)
-                    Agent_Reporter            [analysis node]
+                 Consistency_Validator        [analysis node]
+                  (detect contradictions)
+                          │
+                    Agent_Reporter
                   (report + email draft)
                           │
                          END
@@ -776,6 +783,17 @@ def _should_query_source_code(raw_email: str) -> bool:
     return False
 
 
+def _build_entity_query(state: SystemState, raw_email: str) -> str:
+    """Return best KB search query: entity_query_terms > entity extraction > raw text."""
+    terms = state.get("entity_query_terms") or []
+    if terms:
+        return " ".join(terms[:6])
+    entities = _extract_business_entities(raw_email)
+    if entities:
+        return " ".join(entities[:5])
+    return _extract_search_query(raw_email, max_chars=300)
+
+
 _VIET_SPECIFIC = frozenset(
     # Nguyên âm đặc trưng tiếng Việt (không có trong ASCII Latin)
     "ăâđêôơư"
@@ -1071,6 +1089,113 @@ def email_classifier(state: SystemState) -> dict:
 
 
 # =============================================================================
+# NODE 1a2: ISSUE_ENTITY_EXTRACTOR (runs after Email_Classifier)
+# =============================================================================
+
+@traceable
+def issue_entity_extractor(state: SystemState) -> dict:
+    """
+    Extract structured business entities from email for KB-driven queries.
+
+    This node runs AFTER Email_Classifier and BEFORE Knowledge_Boundary_Validator.
+    All downstream nodes use entity_query_terms for KB queries instead of raw email text.
+
+    Req #2: Must extract system, business_object, tracking_number, order_number,
+    shipment, customer, warehouse, API, endpoint, service, database, workflow, etc.
+    """
+    raw_email = state.get("raw_email") or ""
+    if not raw_email.strip():
+        return {"issue_entities": {}, "entity_query_terms": []}
+
+    # --- Structured entity extraction ---
+    entities: dict = {}
+
+    # 1. External system names (FREX, GHTK, GHN, Shopify, VNPay, Lalamove...)
+    system_names = [
+        m.group(1) for m in re.finditer(
+            r'\b([A-Z][A-Z0-9]{1,}|[A-Z][a-z][A-Za-z]{2,})\b', raw_email
+        )
+        if m.group(1).upper() not in {
+            "I", "KB", "API", "OK", "ID", "UUID", "SKU", "QR", "HTTP", "URL", "JSON",
+            "SQL", "GET", "POST", "PUT", "AI", "UI", "UX", "IT", "PM",
+        }
+    ]
+    if system_names:
+        entities["systems"] = list(dict.fromkeys(system_names[:5]))
+
+    # 2. Tracking / order / waybill numbers
+    tracking = [m.group(0) for m in re.finditer(r'\b[A-Z]{2,4}[-_]?\d{5,}\b', raw_email)]
+    order    = [m.group(0) for m in re.finditer(r'\b\d{8,15}\b', raw_email)]
+    if tracking:
+        entities["tracking_numbers"] = tracking[:3]
+    if order:
+        entities["order_numbers"]    = order[:3]
+
+    # 3. Business objects from Vietnamese vocabulary
+    _BOBJ_MAP = [
+        ("đơn hàng", "order"), ("vận đơn", "waybill"), ("giao hàng", "delivery"),
+        ("lấy hàng", "pickup"), ("trạng thái", "status"), ("thanh toán", "payment"),
+        ("khách hàng", "customer"), ("sản phẩm", "product"), ("kho", "warehouse"),
+        ("tồn kho", "inventory"), ("hóa đơn", "invoice"), ("tích hợp", "integration"),
+        ("webhook", "webhook"), ("API", "API endpoint"), ("lỗi", "error exception"),
+    ]
+    text_lower = raw_email.lower()
+    biz_objs = [en for vi, en in _BOBJ_MAP if vi.lower() in text_lower]
+    if biz_objs:
+        entities["business_objects"] = biz_objs[:5]
+
+    # 4. API / endpoints mentioned
+    apis = [
+        m.group(0) for m in re.finditer(
+            r'/(?:api/v\d+|api|v\d+)[/\w-]*', raw_email
+        )
+    ]
+    if apis:
+        entities["endpoints"] = apis[:3]
+
+    # 5. Error codes / HTTP status codes
+    errors = [m.group(0) for m in re.finditer(r'\b[45]\d{2}\b', raw_email)]
+    errors += [m.group(0) for m in re.finditer(r'\bERROR[_\s]\w+', raw_email)]
+    if errors:
+        entities["error_codes"] = list(dict.fromkeys(errors[:5]))
+
+    # --- Build flat entity_query_terms for KB search ---
+    # Priority: system names, then business objects, then endpoints
+    query_terms: list[str] = []
+    seen: set = set()
+
+    def _add_term(t: str) -> None:
+        t = t.strip().lower()
+        if t and t not in seen and t not in _FORBIDDEN_SEARCH_TERMS:
+            seen.add(t)
+            query_terms.append(t)
+
+    for s in (entities.get("systems") or []):
+        _add_term(s)
+    for b in (entities.get("business_objects") or []):
+        for word in b.split():
+            _add_term(word)
+    for ep in (entities.get("endpoints") or []):
+        _add_term(ep)
+    for e in (entities.get("error_codes") or []):
+        _add_term(e)
+
+    # Fallback: extract from email body if no entities found
+    if not query_terms:
+        query_terms = _extract_business_entities(raw_email)
+
+    logger.info(
+        "[Issue_Entity_Extractor] entities=%s query_terms=%s",
+        list(entities.keys()), query_terms[:5],
+    )
+
+    return {
+        "issue_entities":     entities,
+        "entity_query_terms": query_terms[:8],
+    }
+
+
+# =============================================================================
 # NODE 1b: FEATURE_ANALYST (feature_request path)
 # =============================================================================
 
@@ -1190,7 +1315,7 @@ def feature_analyst(state: SystemState) -> dict:
 
     # ── Part 8: Phase 1 — Retrieval timing ───────────────────────────────────
     t_retrieval = time.perf_counter()
-    search_query = _extract_search_query(raw_email, max_chars=300)
+    search_query = _build_entity_query(state, raw_email)
     logger.info("Feature_Analyst RETRIEVAL_START — query=%r", search_query[:80])
     biz_ctx  = _tool_query_kb("business",    search_query, top_k=3)
     code_ctx = _tool_query_kb("source_code", search_query, top_k=3)
@@ -2053,7 +2178,7 @@ def business_analyst(state: SystemState) -> dict:
     """Phân tích yêu cầu nghiệp vụ — RAG business_collection."""
     t_start      = time.perf_counter()
     raw_email    = state.get("raw_email", "")
-    search_query = _extract_search_query(raw_email, max_chars=300)
+    search_query = _build_entity_query(state, raw_email)
     logs: list[str] = []
 
     global_fb   = state.get("global_review_feedback") or ""
@@ -2214,7 +2339,7 @@ def support_analyst(state: SystemState) -> dict:
 
     # KB retrieval
     t_ret = time.perf_counter()
-    search_q = _extract_search_query(raw_email[:300], max_chars=200)
+    search_q = _build_entity_query(state, raw_email)
     biz_ctx  = _tool_query_kb("business",    search_q, top_k=3)
     code_ctx = _tool_query_kb("source_code", search_q, top_k=2)
     t_ret_elapsed = round(time.perf_counter() - t_ret, 3)
@@ -2345,7 +2470,7 @@ def technical_analyst(state: SystemState) -> dict:
     feat_summary = state.get("feature_summary") or ""
     if feat_summary:
         ctx_parts.append(feat_summary[:200])
-    search_query = _extract_search_query(" ".join(ctx_parts), max_chars=300)
+    search_query = _build_entity_query(state, " ".join(ctx_parts))
 
     # KB retrieval
     t_ret = time.perf_counter()
@@ -3124,12 +3249,15 @@ def _hr_classify_failure(
     if any(kw in iss_text for kw in _ctx_kw):
         categories.append("missing_context")
 
-    # Rule #1/#7: suppress missing_module_info if KB already resolved modules
+    # Rule #7: if Technical_Analyst found ANY affected_modules, missing_module_info = False
     affected = state.get("affected_modules") or []
-    if not affected or len(affected) < 2:
+    ta        = state.get("technical_analysis") or {}
+    ta_files  = (ta.get("code_impact") or {}).get("affected_files") or []
+    has_modules = bool(affected) or bool(ta_files)
+    if not has_modules:
         if not kb_resolved.get("modules_found"):
             categories.append("missing_module_info")
-        # else: KB has module info — don't add to failure categories
+        # else: KB has module info — don't flag as missing
 
     # Rule #1/#7: suppress architecture_unknown if KB already has arch mapping
     tc_conf = _ir_parse_confidence(tech_analysis.get("confidence", 0))
@@ -3200,7 +3328,10 @@ def _hr_build_questions(
         if kb_mods:
             # Rule #1 GOOD pattern: state what AI already knows, ask only for corrections
             mod_list = ", ".join(f"`{m}`" for m in kb_mods[:5])
-            topic    = feature_sum if feature_sum else f"tính năng loại {cat}"
+            entity_terms = state.get("entity_query_terms") or []
+            topic    = feature_sum if feature_sum else (
+                entity_terms[0] if entity_terms else "vấn đề đang điều tra"
+            )
             _add_q(
                 question=(
                     f"KB analysis xác định các module liên quan đến '{topic}': {mod_list}. "
@@ -3222,7 +3353,10 @@ def _hr_build_questions(
             )
         else:
             # KB has nothing — allowed to ask, per Rule #2
-            topic = feature_sum if feature_sum else f"tính năng loại {cat}"
+            entity_terms = state.get("entity_query_terms") or []
+            topic = feature_sum if feature_sum else (
+                entity_terms[0] if entity_terms else "vấn đề đang điều tra"
+            )
             _add_q(
                 question=(
                     f"Danh sách module / service trong Gift-Shop chịu trách nhiệm xử lý '{topic}'? "
@@ -3525,23 +3659,35 @@ def _hr_build_actions(
 
 # ── Rule helpers ──────────────────────────────────────────────────────────────
 
-def _hr_kb_auto_resolve(cat: str, feature_sum: str, affected: list) -> dict:
+def _hr_kb_auto_resolve(state: SystemState) -> dict:
     """
     Rule #1 / #7: Query all three KB collections BEFORE asking the human.
-    Returns a dict describing what the AI already knows from internal sources.
+    NEVER uses email_category as a search term — entities and feature content only.
     """
     resolved: dict = {
-        "modules_found":      [],    # file paths / module names extracted from KB
+        "modules_found":      [],
         "source_code_found":  False,
         "arch_found":         False,
-        "kb_module_summary":  "",    # human-readable list for the report
+        "kb_module_summary":  "",
         "kb_arch_summary":    "",
-        "auto_continue":      False, # Rule #7 — True = suppress module/arch questions
+        "auto_continue":      False,
     }
     try:
         import re as _re
+        raw_email   = state.get("raw_email") or ""
+        feature_sum = state.get("feature_summary") or ""
 
-        query_core = " | ".join(filter(None, [feature_sum[:100], cat]))
+        # Build query from entity terms (preferred) or feature summary or email entities.
+        # email_category (bug_report, feature_request, etc.) is NEVER used as a query term.
+        entity_terms = state.get("entity_query_terms") or []
+        if entity_terms:
+            query_core = " ".join(entity_terms[:6])
+        elif feature_sum.strip():
+            query_core = feature_sum[:200]
+        else:
+            from_email = _extract_business_entities(raw_email)
+            query_core = " ".join(from_email[:4]) if from_email else _extract_search_query(raw_email, max_chars=200)
+
         if not query_core.strip():
             return resolved
 
@@ -3570,13 +3716,22 @@ def _hr_kb_auto_resolve(cat: str, feature_sum: str, affected: list) -> dict:
             resolved["arch_found"] = True
             resolved["kb_arch_summary"] = tech_ctx[:400]
 
-        # — Rule #7 auto-continue flag ─────────────────────────────────────────
+        # — Business collection (workflow context) ──────────────────────────────
+        biz_ctx = _tool_query_kb(
+            "business",
+            f"workflow process business rule {query_core}",
+            top_k=3,
+        )
+        if "Không tìm thấy" not in biz_ctx and "Lỗi" not in biz_ctx and len(biz_ctx) > 80:
+            resolved["biz_found"]     = True
+            resolved["kb_biz_summary"] = biz_ctx[:300]
+
         resolved["auto_continue"] = (
             resolved["source_code_found"] and resolved["arch_found"]
         )
 
     except Exception:
-        pass  # KB unavailable — fall through to asking user
+        pass
 
     return resolved
 
@@ -3732,7 +3887,7 @@ def human_review(state: SystemState) -> dict:
     # Query all internal sources BEFORE classifying failure or building questions.
     feature_sum  = state.get("feature_summary") or ""
     affected     = state.get("affected_modules") or []
-    kb_resolved  = _hr_kb_auto_resolve(cat, feature_sum, affected)
+    kb_resolved  = _hr_kb_auto_resolve(state)
     logs.append(
         f"[Human_Review] KB auto-resolve: source_code={kb_resolved['source_code_found']} "
         f"arch={kb_resolved['arch_found']} modules={len(kb_resolved['modules_found'])} "
@@ -4298,6 +4453,107 @@ def human_review(state: SystemState) -> dict:
             "human_review_failure_categories": failure_categories,
             "human_review_elapsed_s":          elapsed,
         },
+    }
+
+
+# =============================================================================
+# NODE: CONSISTENCY_VALIDATOR (runs after Global_Reviewer PASS)
+# =============================================================================
+
+@traceable
+def consistency_validator(state: SystemState) -> dict:
+    """
+    Req #8: Detect contradictions in the investigation state before final output.
+
+    Checked contradictions:
+    - affected_modules != [] but missing_module_info in failure_categories
+    - Technical_Analyst found files but HR asks module questions
+    - repository FOUND + IN_SCOPE but HR asks for source/module info
+    - can_conclude=True but status=ESCALATED/NEED_MORE_INFO
+    - missing_context=[] but questions_to_human > 0
+    """
+    contradictions: list[str] = []
+
+    affected  = state.get("affected_modules") or []
+    ta        = state.get("technical_analysis") or {}
+    ta_files  = (ta.get("code_impact") or {}).get("affected_files") or []
+    hr_pkg    = state.get("human_review_package") or {}
+    questions = hr_pkg.get("questions_to_human") or []
+    fail_cats = hr_pkg.get("failure_categories") or []
+    repo_map  = state.get("repository_mapping") or "FOUND"
+    scope     = state.get("scope_status") or "IN_SCOPE"
+
+    # Check 1: Technical Analyst found modules → missing_module_info must be False
+    if (affected or ta_files) and "missing_module_info" in fail_cats:
+        contradictions.append(
+            f"CONTRADICTION: affected_modules={len(affected)} ta_files={len(ta_files)}"
+            f" but 'missing_module_info' in failure_categories"
+        )
+
+    # Check 2: TA found files but HR generates module/service questions
+    if ta_files:
+        module_qs = [
+            q for q in questions
+            if any(kw in (q.get("question") or "").lower()
+                   for kw in ("module nào", "service nào", "which module", "which service"))
+        ]
+        if module_qs:
+            contradictions.append(
+                f"CONTRADICTION: Technical_Analyst identified {len(ta_files)} affected_files "
+                f"but Human_Review generated {len(module_qs)} module/service questions"
+            )
+
+    # Check 3: repo FOUND + IN_SCOPE but HR asks for source code / architecture
+    if repo_map == "FOUND" and scope in ("IN_SCOPE", "PARTIAL") and questions:
+        arch_qs = [
+            q for q in questions
+            if any(kw in (q.get("question") or "").lower()
+                   for kw in ("source code", "kiến trúc", "architecture", "module nào",
+                               "service nào", "file nào"))
+        ]
+        if arch_qs:
+            contradictions.append(
+                f"CONTRADICTION: repository_mapping=FOUND scope={scope} but HR asks "
+                f"{len(arch_qs)} questions about source code / architecture"
+            )
+
+    # Check 4: investigation can conclude but status says otherwise
+    inv_status = hr_pkg.get("investigation_status") or ""
+    can_conclude = hr_pkg.get("can_conclude", False)
+    if can_conclude and inv_status in ("ESCALATED", "NEED_MORE_INFORMATION"):
+        contradictions.append(
+            f"CONTRADICTION: can_conclude=True but investigation_status='{inv_status}'"
+        )
+
+    # Check 5: no missing_context but questions exist
+    missing_ctx = hr_pkg.get("missing_context") or []
+    if not missing_ctx and questions:
+        contradictions.append(
+            f"CONTRADICTION: missing_context is empty but "
+            f"questions_to_human has {len(questions)} items — questions must be grounded"
+        )
+
+    passed = not contradictions
+
+    if contradictions:
+        logger.warning(
+            "[Consistency_Validator] %d contradiction(s): %s",
+            len(contradictions), contradictions,
+        )
+    else:
+        logger.info("[Consistency_Validator] PASSED — no contradictions")
+
+    return {
+        "consistency_report": {
+            "passed":        passed,
+            "contradictions": contradictions,
+            "checked_at":    time.time(),
+            "summary": (
+                f"PASSED ({len(affected)} modules, {len(ta_files)} TA files)"
+                if passed else
+                f"FAILED: {len(contradictions)} contradiction(s)"
+            ),
+        }
     }
 
 
@@ -6426,17 +6682,17 @@ def _route_after_global_review(state: SystemState) -> str:
 
     # PASS
     if approved and score >= 80:
-        logger.info("Global_Reviewer → PASS (score=%d) → Agent_Reporter", score)
-        return "Agent_Reporter"
+        logger.info("Global_Reviewer → PASS (score=%d) → Consistency_Validator", score)
+        return "Consistency_Validator"
 
     # Iterations exhausted
     if iterations >= MAX_GLOBAL_REVIEW_ITERATIONS:
         if approved and score >= REPORTER_MIN_SCORE:
             logger.warning(
-                "Global_Reviewer → AUTO-PASS (iter=%d score=%d≥%d) → Agent_Reporter",
+                "Global_Reviewer → AUTO-PASS (iter=%d score=%d≥%d) → Consistency_Validator",
                 iterations, score, REPORTER_MIN_SCORE,
             )
-            return "Agent_Reporter"
+            return "Consistency_Validator"
         logger.warning(
             "Global_Reviewer → ESCALATE iter=%d score=%d → Human_Review",
             iterations, score,
@@ -6469,38 +6725,39 @@ def build_admin_subgraph() -> StateGraph:
     Admin Sub-Graph with category-specific pipelines.
 
     All paths:
-        EC → KBV → (category routing or OUT_OF_SCOPE → Human_Review)
+        EC → IEE → KBV → (category routing or OUT_OF_SCOPE → Human_Review)
 
     feature_request:
-        EC → KBV → BA → FA → TA → GR
+        EC → IEE → KBV → BA → FA → TA → GR → CV → Agent_Reporter
         GR retry → revision_target (FA/TA/BA) → reconnects via category routing
 
     business_request:
-        EC → KBV → BA → GR
+        EC → IEE → KBV → BA → GR → CV → Agent_Reporter
         GR retry → BA → GR
 
     support_request:
-        EC → KBV → SA → TA → GR
+        EC → IEE → KBV → SA → TA → GR → CV → Agent_Reporter
         GR retry → SA → TA → GR
 
     bug_report:
-        EC → KBV → BA → SA → TA → Evidence_Collector → Root_Cause_Analyzer → GR
+        EC → IEE → KBV → BA → SA → TA → Evidence_Collector → Root_Cause_Analyzer → GR → CV → Agent_Reporter
         GR retry →
             Revision_Analyst (→ RCA) for RCA issues
             Technical_Analyst (→ EC → RCA) for code issues
             Business_Analyst (→ SA → TA → EC → RCA) for context issues
 
     OUT_OF_SCOPE:
-        EC → KBV → Human_Review  (immediate escalation, no analysis)
+        EC → IEE → KBV → Human_Review  (immediate escalation, no analysis)
 
-    Legend: EC=Email_Classifier KBV=Knowledge_Boundary_Validator
+    Legend: EC=Email_Classifier IEE=Issue_Entity_Extractor KBV=Knowledge_Boundary_Validator
             BA=Business_Analyst FA=Feature_Analyst SA=Support_Analyst
-            TA=Technical_Analyst GR=Global_Reviewer
+            TA=Technical_Analyst GR=Global_Reviewer CV=Consistency_Validator
     """
     g = StateGraph(SystemState)
 
     # ── Nodes ─────────────────────────────────────────────────────────────────
     g.add_node("Email_Classifier",             email_classifier)
+    g.add_node("Issue_Entity_Extractor",       issue_entity_extractor)
     g.add_node("Knowledge_Boundary_Validator", knowledge_boundary_validator)
     g.add_node("Business_Analyst",             business_analyst)
     g.add_node("Support_Analyst",              support_analyst)
@@ -6512,12 +6769,14 @@ def build_admin_subgraph() -> StateGraph:
     g.add_node("Revision_Analyst",             revision_analyst)
     g.add_node("Agent_Reporter",               agent_reporter)
     g.add_node("Human_Review",                 human_review)
+    g.add_node("Consistency_Validator",        consistency_validator)
 
     # ── START → Email_Classifier ──────────────────────────────────────────────
     g.add_edge(START, "Email_Classifier")
 
-    # ── Email_Classifier → Knowledge_Boundary_Validator (always) ─────────────
-    g.add_edge("Email_Classifier", "Knowledge_Boundary_Validator")
+    # ── Email_Classifier → Issue_Entity_Extractor → Knowledge_Boundary_Validator
+    g.add_edge("Email_Classifier",       "Issue_Entity_Extractor")
+    g.add_edge("Issue_Entity_Extractor", "Knowledge_Boundary_Validator")
 
     # ── Knowledge_Boundary_Validator → analysis node or Human_Review ─────────
     # OUT_OF_SCOPE  → Human_Review  (skip all analysis)
@@ -6566,16 +6825,20 @@ def build_admin_subgraph() -> StateGraph:
         "Global_Reviewer",
         _route_after_global_review,
         {
-            "Agent_Reporter":     "Agent_Reporter",
-            "Human_Review":       "Human_Review",
+            "Consistency_Validator": "Consistency_Validator",
+            "Agent_Reporter":        "Agent_Reporter",
+            "Human_Review":          "Human_Review",
             # Retry targets — routes back into category-aware pipeline
-            "Feature_Analyst":    "Feature_Analyst",
-            "Technical_Analyst":  "Technical_Analyst",
-            "Business_Analyst":   "Business_Analyst",
-            "Support_Analyst":    "Support_Analyst",
-            "Revision_Analyst":   "Revision_Analyst",  # bug_report RCA revision
+            "Feature_Analyst":       "Feature_Analyst",
+            "Technical_Analyst":     "Technical_Analyst",
+            "Business_Analyst":      "Business_Analyst",
+            "Support_Analyst":       "Support_Analyst",
+            "Revision_Analyst":      "Revision_Analyst",  # bug_report RCA revision
         },
     )
+
+    # ── Consistency_Validator → Agent_Reporter ────────────────────────────────
+    g.add_edge("Consistency_Validator", "Agent_Reporter")
 
     # ── Revision_Analyst → Root_Cause_Analyzer (bug_report RCA loop) ─────────
     g.add_edge("Revision_Analyst", "Root_Cause_Analyzer")
