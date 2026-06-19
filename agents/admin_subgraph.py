@@ -4230,57 +4230,224 @@ def human_review(state: SystemState) -> dict:
 # NODE 1a: AGENT_INVESTIGATOR (bug_report path — RCA)
 # =============================================================================
 
+# ── Business entity vocabulary for KB search ─────────────────────────────────
+# Maps Vietnamese business terms to English search terms (KB indexed in EN).
+_BIZ_ENTITY_MAP: list[tuple[str, str]] = [
+    ("đơn hàng",        "order"),
+    ("vận đơn",         "waybill shipment"),
+    ("mã vận đơn",      "tracking waybill"),
+    ("giao hàng",       "delivery shipment"),
+    ("lấy hàng",        "pickup collection"),
+    ("trạng thái",      "status tracking"),
+    ("cập nhật",        "update sync"),
+    ("thanh toán",      "payment"),
+    ("khách hàng",      "customer"),
+    ("sản phẩm",        "product"),
+    ("kho",             "warehouse inventory"),
+    ("tồn kho",         "inventory stock"),
+    ("đối tác",         "partner"),
+    ("shipper",         "shipper delivery"),
+    ("nhà vận chuyển",  "carrier logistics"),
+    ("hóa đơn",         "invoice"),
+    ("phiếu",           "voucher ticket"),
+    ("luồng xử lý",     "workflow process"),
+    ("tích hợp",        "integration API"),
+    ("webhook",         "webhook callback"),
+    ("API",             "API endpoint"),
+    ("lỗi",             "error exception"),
+    ("không hoạt động", "failure not working"),
+    ("bị treo",         "stuck hang timeout"),
+    ("không xử lý",     "unprocessed stuck"),
+]
+
+# Email classification labels that must NEVER be used as KB search queries
+_FORBIDDEN_SEARCH_TERMS = frozenset([
+    "bug_report", "bug report", "feature_request", "feature request",
+    "support_request", "support request", "business_request", "business request",
+    "incident", "ticket", "issue", "problem report",
+])
+
+
+def _extract_business_entities(raw_email: str) -> list[str]:
+    """
+    Extract business entities from email for KB search.
+    Returns deduplicated list of search terms derived from email content.
+
+    Rules:
+    - NEVER include email classification labels (bug_report, incident, etc.)
+    - Extract system names (capitalized words), business objects, actions
+    - Map Vietnamese terms to English KB search terms
+    - Return max 5 distinct queries
+    """
+    queries: list[str] = []
+    seen: set[str] = set()
+    text = raw_email.lower()
+
+    def _add(q: str) -> None:
+        q = q.strip()
+        if q and q not in seen and q not in _FORBIDDEN_SEARCH_TERMS:
+            seen.add(q)
+            queries.append(q)
+
+    # 1. Detect external system names (ALL-CAPS or CamelCase proper nouns)
+    #    Examples: FREX, GHTK, VNPay, GHN, Shopify
+    for m in re.finditer(r'\b([A-Z][A-Z0-9]{1,}|[A-Z][a-z][A-Za-z0-9]{2,})\b', raw_email):
+        word = m.group(1)
+        if word.upper() not in {"I", "KB", "API", "OK", "ID", "UUID", "SKU", "QR"}:
+            _add(word.lower())
+
+    # 2. Map Vietnamese business terms to English search terms
+    for vi_term, en_term in _BIZ_ENTITY_MAP:
+        if vi_term in text:
+            _add(en_term)
+
+    # 3. Extract order/tracking codes mentioned explicitly
+    for m in re.finditer(r'\b([A-Z]{2,4}[-_]?\d{4,}|[A-Z]{2,}\d{4,})\b', raw_email):
+        _add(m.group(1).lower())  # just the pattern, not the actual code
+
+    # 4. If too few queries, fall back to core email content (stripped of noise)
+    if len(queries) < 2:
+        _add(_extract_search_query(raw_email, max_chars=200))
+
+    return queries[:5]
+
+
+def _extract_investigation_intent(raw_email: str) -> str:
+    """
+    Build a concise Investigation Intent statement from the email.
+
+    Format:
+      User đang yêu cầu: [what they want]
+      KHÔNG yêu cầu: [what they don't want — helps keep analysis focused]
+      Entities cần tìm: [list of business entities to search]
+
+    This intent statement is injected into the investigator prompt so the LLM
+    stays focused on the actual request instead of wandering into architecture
+    or module explanations the user never asked for.
+    """
+    lines = [l.strip() for l in raw_email.strip().splitlines() if l.strip()]
+    # Remove greeting/sign-off noise for cleaner intent detection
+    core_lines = lines[:]
+    if core_lines and any(n in core_lines[0].lower() for n in ["kính gửi", "chào ", "dear "]):
+        core_lines = core_lines[1:]
+    if core_lines and any(n in core_lines[-1].lower() for n in ["trân trọng", "regards", "cảm ơn"]):
+        core_lines = core_lines[:-1]
+    core = " ".join(core_lines).strip()[:400]
+
+    entities = _extract_business_entities(raw_email)
+
+    return (
+        f"User đang yêu cầu: {core}\n"
+        f"Entities cần search KB: {', '.join(entities) if entities else '(xem email)'}\n"
+        f"KHÔNG yêu cầu: giải thích kiến trúc, liệt kê toàn bộ module, "
+        f"phân tích hệ thống ngoài phạm vi email."
+    )
+
+
 _INVESTIGATOR_SYSTEM = """\
 Bạn là chuyên gia điều tra kỹ thuật cấp cao cho hệ thống Gift-Shop POS.
 
 NGÔN NGỮ: Viết TOÀN BỘ bằng TIẾNG VIỆT.
 Chỉ dùng tiếng Anh cho: tên file, tên hàm, tên biến, câu lệnh code, error message.
 
-Nhiệm vụ: Phân tích báo cáo lỗi và đưa ra phân tích nguyên nhân gốc rễ (RCA)
-dựa trên Knowledge Base và trạng thái hệ thống.
+═══════════════════════════════════════════════════════
+QUY TẮC ĐIỀU TRA — BẮT BUỘC TUYỆT ĐỐI
+═══════════════════════════════════════════════════════
 
-Cấu trúc BẮT BUỘC (dùng đúng heading):
+1. KHÔNG BAO GIỜ bịa đặt tên file, hàm, module, service, bảng DB.
+   Nếu file/module không có trong KB hoặc email:
+   → Viết: "AI chưa xác định được file liên quan."
+   → KHÔNG viết: order_processing.py / tracking_service.js / shipment_handler.py
+     trừ khi tên đó xuất hiện chính xác trong KB context được cung cấp.
 
-## 1. Tóm tắt Vấn đề
-Một hoặc hai câu mô tả những gì đã được báo cáo.
+2. Root Cause CHỈ được viết khi có Evidence Chain đầy đủ:
+   Evidence → Source (KB/email) → Function → File → Reason
+   Nếu thiếu bất kỳ bước nào:
+   → "Root Cause chưa đủ bằng chứng từ repository hiện tại."
 
-## 2. Phân tích Nguyên nhân Gốc rễ
-Nguyên nhân có khả năng nhất, xác định rõ ràng với tên cụ thể (file, hàm, bảng DB...).
+3. email_category (bug_report, incident...) KHÔNG phải entity kỹ thuật.
+   KHÔNG được nhắc đến "bug_report", "incident" như thể chúng là feature hay module.
+   Chỉ search KB bằng business entity từ email (đơn hàng, FREX, tracking...).
 
-## 3. Bằng chứng Tìm được
-Các sự kiện/snippet từ Knowledge Base hỗ trợ phân tích. Trích dẫn tên file/hàm cụ thể.
+4. KHÔNG hỏi thông tin đã có trong email.
+   Nếu email đã ghi "FREX", "XX56565", "đơn hàng" → KHÔNG hỏi lại.
 
-## 4. Các Thành phần Bị ảnh hưởng
-Danh sách bullet: file / module / bảng DB / API endpoint bị ảnh hưởng.
+5. Câu hỏi cho người dùng (Section 6) PHẢI kèm lý do cụ thể:
+   SAI: "Module nào xử lý bug_report?"
+   ĐÚNG: "Repository hiện tại không có source code của FREX.
+          Bạn có thể cung cấp API spec hoặc repository của FREX không?"
 
-## 5. Hướng Khắc phục Đề xuất
-Các bước cụ thể, có thể thực hiện ngay (đánh số 1, 2, 3...).
+6. Giả thuyết kỹ thuật và Root Cause phải đặt CUỐI báo cáo (Section 7 & 8).
+   Phần ưu tiên là vấn đề người dùng và những gì AI xác nhận được.
+═══════════════════════════════════════════════════════
 
-## 6. Đánh giá Rủi ro
-MỘT trong: THẤP | TRUNG BÌNH | CAO — kèm một câu giải thích lý do.
+Cấu trúc BẮT BUỘC — ĐÂY LÀ THỨ TỰ ƯU TIÊN:
 
-QUY TẮC:
-- Mỗi section PHẢI có nội dung thực. Không được để trống.
-- Tham chiếu định danh thực tế từ ngữ cảnh (file/hàm/bảng cụ thể).
-- Nếu KB không đủ → nói rõ tại section đó, KHÔNG bịa đặt.
-- Nếu có review_feedback → tích hợp từng điểm vào phân tích, KHÔNG bỏ qua.
+## 1. Vấn đề Người dùng Báo
+Mô tả ĐÚNG vấn đề gốc từ email. Không diễn giải thêm, không thêm giả định.
+
+## 2. AI Xác nhận được
+Những gì tìm thấy trong KB/source code liên quan TRỰC TIẾP đến vấn đề.
+Nếu không tìm thấy: "AI chưa tìm thấy thông tin liên quan trong repository."
+CHỈ đề cập tên file/module/hàm nếu chúng xuất hiện chính xác trong KB context.
+
+## 3. Ảnh hưởng
+Tác động của vấn đề: đến user / business / hệ thống.
+Dựa trên thông tin từ email và KB — không suy diễn tự do.
+
+## 4. AI Đã Kiểm tra
+Liệt kê cụ thể những gì AI đã search (lấy từ Search Trail được cung cấp):
+  ✓ Business KB — [query terms dùng]
+  ✓/✗ Source Code KB — [query terms dùng]
+  ✓/✗ Technical KB — [kết quả]
+Đây là phần minh bạch hóa quá trình điều tra.
+
+## 5. Những gì Còn thiếu
+Thông tin cần có để điều tra tiếp:
+  - System X không có trong repository → cần source code / API spec / tài liệu
+  - Không tìm thấy log / error detail
+  - Thiếu access vào môi trường thực tế
+Nếu không thiếu gì: "Đã có đủ thông tin để kết luận."
+
+## 6. Hành động Cần (nếu có)
+Câu hỏi cho người dùng CHỈ đặt ở đây.
+Mỗi câu hỏi PHẢI kèm lý do tại sao cần.
+Nếu không cần hỏi: "Không cần thêm thông tin."
+
+## 7. Giả thuyết Kỹ thuật (chỉ khi có bằng chứng từ KB)
+CHỈ viết section này nếu tìm thấy evidence cụ thể trong KB context được cung cấp.
+Mỗi giả thuyết PHẢI kèm: evidence → source → lý do.
+Nếu không có evidence từ KB: BỎ QUA hoặc viết "Chưa có đủ bằng chứng để đưa ra giả thuyết."
+
+## 8. Root Cause (chỉ khi đủ evidence chain)
+Chỉ viết nếu: Evidence → Repository → Function/Module → File → Reason đều có.
+Nếu thiếu bất kỳ bước nào:
+"Root Cause chưa đủ bằng chứng. Xem mục 'Những gì còn thiếu' (Section 5)."
+Nếu có revision feedback → tích hợp từng điểm, KHÔNG bỏ qua.
 """ + _KB_BOUNDARY_BLOCK
 
-# Required section patterns for Agent_Investigator validation
+# Required section patterns for Agent_Investigator validation (new 8-section structure)
 _INV_REQUIRED = {
-    "Tóm tắt Vấn đề":     [r"## 1", r"tóm tắt v[aấ]n [dđ][eề]", r"v[aấ]n [dđ][eề]"],
-    "Nguyên nhân Gốc rễ": [r"## 2", r"nguyên nhân", r"root cause", r"gốc r[eễ]"],
-    "Bằng chứng":         [r"## 3", r"b[aằ]ng ch[uứ]ng", r"evidence", r"tìm được"],
-    "Thành phần":         [r"## 4", r"thành ph[aầ]n", r"b[ịi] [aả]nh h[ưu][oở]ng", r"module"],
-    "Khắc phục":          [r"## 5", r"kh[aắ]c ph[uụ]c", r"fix", r"h[ưu][oớ]ng"],
-    "Rủi ro":             [r"## 6", r"r[uủ]i ro", r"thấp|trung bình|cao"],
+    "Vấn đề Người dùng":  [r"## 1", r"v[aấ]n [dđ][eề] ng[ưu][oờ]i d[uù]ng", r"ng[ưu][oờ]i d[uù]ng b[aá]o"],
+    "AI Xác nhận":        [r"## 2", r"ai x[aá]c nh[aậ]n", r"x[aá]c nh[aậ]n [dđ][ưu][oợ]c"],
+    "Ảnh hưởng":          [r"## 3", r"[aả]nh h[ưu][oở]ng", r"t[aá]c [dđ][oô]ng"],
+    "AI Đã Kiểm tra":     [r"## 4", r"ai [dđ][aã] ki[eể]m tra", r"[dđ][aã] ki[eể]m tra", r"search trail"],
+    "Còn thiếu":          [r"## 5", r"c[oò]n thi[eế]u", r"thi[eế]u", r"ch[ưu]a [dđ][uủ]"],
+    "Hành động Cần":      [r"## 6", r"h[aà]nh [dđ][oô]ng c[aầ]n", r"kh[oô]ng c[aầ]n h[oỏ]i"],
 }
 
 
 @traceable(name="Agent_Investigator", run_type="chain", tags=["admin_subgraph", "investigator"])
 def agent_investigator(state: SystemState) -> dict:
     """
-    RCA cho Bug Report: smart search_query + conditional source_code query.
+    RCA cho Bug Report: entity-based search, intent-focused, evidence-gated.
+
+    New flow:
+      1. Extract Investigation Intent (what user actually wants)
+      2. Extract Business Entities (NOT email_category labels)
+      3. Search KB per entity — build search trail
+      4. Build evidence-focused prompt with intent + search trail
+      5. LLM writes 8-section report (user problem first, root cause last)
 
     Input:  raw_email, review_feedback (nếu revision từ Agent_Reviewer)
             global_review_feedback (nếu rejection từ Global_Reviewer)
@@ -4288,8 +4455,8 @@ def agent_investigator(state: SystemState) -> dict:
     """
     t_start   = time.perf_counter()
     raw_email = state.get("raw_email", "")
-    review_fb = state.get("review_feedback") or ""      # từ Agent_Reviewer
-    global_fb = state.get("global_review_feedback") or ""  # từ Global_Reviewer
+    review_fb = state.get("review_feedback") or ""
+    global_fb = state.get("global_review_feedback") or ""
     iteration = state.get("review_iterations", 0)
     prev_findings = state.get("investigation_findings") or ""
 
@@ -4301,69 +4468,120 @@ def agent_investigator(state: SystemState) -> dict:
     tools_used: list[str] = []
     logs.append(f"[Investigator] START iter={iteration}")
 
-    # ── Retrieval ─────────────────────────────────────────────────────────────
-    search_query = _extract_search_query(raw_email, max_chars=300)
-    need_code    = _should_query_source_code(raw_email)
+    # ── Step 1: Extract Investigation Intent ─────────────────────────────────
+    intent = _extract_investigation_intent(raw_email)
+    logger.info("Agent_Investigator INTENT: %r", intent[:200])
+    logs.append(f"[Investigator] intent={intent[:120]}")
 
+    # ── Step 2: Extract Business Entities (not category labels) ──────────────
+    entities = _extract_business_entities(raw_email)
+    logger.info("Agent_Investigator ENTITIES: %r", entities)
+    logs.append(f"[Investigator] entities={entities}")
+
+    # ── Step 3: KB search per entity — build explicit search trail ───────────
     t_ret = time.perf_counter()
-    if need_code:
-        src_ctx = _tool_query_kb("source_code", search_query, top_k=3)
-        tools_used.append("query_kb:source_code")
-    else:
-        src_ctx = "[source_code KB] Bỏ qua — không có tín hiệu code trong email."
+    biz_parts: list[str] = []
+    src_parts: list[str] = []
+    search_trail_lines: list[str] = []
+    need_code = _should_query_source_code(raw_email)
 
-    biz_ctx    = _tool_query_kb("business", search_query, top_k=3)
+    for entity_query in entities:
+        if entity_query in _FORBIDDEN_SEARCH_TERMS:
+            search_trail_lines.append(f"  ✗ SKIP '{entity_query}' — classification label, not a business entity")
+            continue
+
+        biz_result = _tool_query_kb("business", entity_query, top_k=2)
+        biz_found  = not biz_result.startswith(f"[KB/business] Không tìm thấy")
+        biz_parts.append(biz_result)
+        search_trail_lines.append(
+            f"  {'✓' if biz_found else '✗'} Business KB — query: '{entity_query}'"
+        )
+        tools_used.append(f"query_kb:business:{entity_query}")
+
+        if need_code:
+            src_result = _tool_query_kb("source_code", entity_query, top_k=2)
+            src_found  = not src_result.startswith(f"[KB/source_code] Không tìm thấy")
+            src_parts.append(src_result)
+            search_trail_lines.append(
+                f"  {'✓' if src_found else '✗'} Source Code KB — query: '{entity_query}'"
+            )
+            tools_used.append(f"query_kb:source_code:{entity_query}")
+
+    # Always query technical collection with the first entity
+    if entities:
+        tech_result = _tool_query_kb("technical", entities[0], top_k=2)
+        tech_found  = not tech_result.startswith(f"[KB/technical] Không tìm thấy")
+        search_trail_lines.append(
+            f"  {'✓' if tech_found else '✗'} Technical KB — query: '{entities[0]}'"
+        )
+        tools_used.append(f"query_kb:technical:{entities[0]}")
+        biz_parts.append(tech_result)  # merge into biz context
+
+    if not need_code:
+        search_trail_lines.append("  ✗ Source Code KB — skipped (no technical signals in email)")
+
     sys_status = _tool_get_system_status()
-    tools_used += ["query_kb:business", "get_system_status"]
+    tools_used.append("get_system_status")
     t_ret_elapsed = round(time.perf_counter() - t_ret, 3)
 
+    biz_ctx = "\n\n---\n\n".join(biz_parts) or "[Business/Technical KB] Không tìm thấy ngữ cảnh liên quan."
+    src_ctx = "\n\n---\n\n".join(src_parts) or "[Source Code KB] Không tìm thấy hoặc bỏ qua."
+    search_trail = "\n".join(search_trail_lines) or "  (không có query nào được thực hiện)"
+
     logger.info(
-        "Agent_Investigator RETRIEVAL_DONE — src=%dch biz=%dch need_code=%s %.2fs",
-        len(src_ctx) if need_code else 0, len(biz_ctx), need_code, t_ret_elapsed,
+        "Agent_Investigator RETRIEVAL_DONE — entities=%d biz=%dch src=%dch need_code=%s %.2fs",
+        len(entities), len(biz_ctx), len(src_ctx), need_code, t_ret_elapsed,
     )
     logs.append(
-        f"[Investigator] retrieval: src={'%dch' % len(src_ctx) if need_code else 'SKIP'} "
-        f"biz={len(biz_ctx)}ch {t_ret_elapsed}s"
+        f"[Investigator] retrieval: entities={entities} "
+        f"biz={len(biz_ctx)}ch src={len(src_ctx)}ch {t_ret_elapsed}s"
     )
 
-    # ── Revision mode — đưa findings vòng trước vào prompt ───────────────────
+    # ── Step 4: Build prompt ──────────────────────────────────────────────────
     revision_section = ""
     if iteration > 0 and prev_findings.strip():
         active_fb = review_fb or global_fb
         revision_section = (
             f"═══ REVISION — VÒNG {iteration} ═══\n"
-            f"Đây là phân tích bạn đã trả trong vòng trước:\n\n"
-            f"{prev_findings}\n\n"
+            f"Phân tích vòng trước:\n\n{prev_findings}\n\n"
             f"FEEDBACK cần sửa:\n{active_fb}\n\n"
             f"NGUYÊN TẮC SỬA:\n"
-            f"1. Giữ nguyên các section đã tốt — chỉ sửa/bổ sung phần bị chỉ ra.\n"
+            f"1. Giữ nguyên các section đã đúng — chỉ sửa phần được chỉ ra.\n"
             f"2. KHÔNG rút ngắn — độ dài PHẢI >= {len(prev_findings) // 2} ký tự.\n"
-            f"3. Bổ sung trích dẫn cụ thể (tên file/hàm) nếu thiếu bằng chứng.\n"
+            f"3. Không được thêm file/module không có trong KB context bên dưới.\n"
             f"══════════════════════════════\n\n"
         )
         logger.info(
-            "Agent_Investigator REVISION_MODE — iter=%d prev=%dch review_fb=%dch global_fb=%dch",
-            iteration, len(prev_findings), len(review_fb), len(global_fb),
+            "Agent_Investigator REVISION_MODE — iter=%d prev=%dch fb=%dch",
+            iteration, len(prev_findings), len(review_fb or global_fb),
         )
-        logs.append(
-            f"[Investigator] REVISION_MODE: iter={iteration} prev={len(prev_findings)}ch"
-        )
+        logs.append(f"[Investigator] REVISION_MODE: iter={iteration} prev={len(prev_findings)}ch")
     else:
         if review_fb:
-            revision_section = f"**Reviewer Feedback — tích hợp toàn bộ:**\n{review_fb}\n\n"
+            revision_section += f"**Reviewer Feedback:**\n{review_fb}\n\n"
         if global_fb:
-            revision_section += f"**Global Reviewer Feedback — phân tích bị từ chối:**\n{global_fb}\n\n"
+            revision_section += f"**Global Reviewer Feedback:**\n{global_fb}\n\n"
 
     human_prompt = (
         f"{revision_section}"
-        f"**Admin Report:**\n{raw_email}\n\n"
-        f"**Source Code Context:**\n{src_ctx}\n\n"
-        f"**Business Documents Context:**\n{biz_ctx}\n\n"
-        f"**System Status:**\n{sys_status}\n\n"
-        f"Phân tích theo đúng 6 section đã quy định. Mỗi section phải có nội dung thực."
+        f"═══ INVESTIGATION INTENT ═══\n"
+        f"{intent}\n\n"
+        f"═══ EMAIL GỐC ═══\n"
+        f"{raw_email}\n\n"
+        f"═══ SEARCH TRAIL (những gì AI đã tìm) ═══\n"
+        f"{search_trail}\n\n"
+        f"═══ BUSINESS / TECHNICAL KB CONTEXT ═══\n"
+        f"{biz_ctx[:2000]}\n\n"
+        f"═══ SOURCE CODE KB CONTEXT ═══\n"
+        f"{src_ctx[:1200]}\n\n"
+        f"═══ SYSTEM STATUS ═══\n"
+        f"{sys_status}\n\n"
+        f"Viết báo cáo theo đúng 8 section trong system prompt.\n"
+        f"Section 7 và 8 (Giả thuyết / Root Cause) CHỈ viết khi có evidence từ KB context trên.\n"
+        f"Section 4 (AI Đã Kiểm tra) PHẢI liệt kê nội dung Search Trail ở trên."
     )
 
-    # ── LLM invoke ────────────────────────────────────────────────────────────
+    # ── Step 5: LLM invoke ────────────────────────────────────────────────────
     t_llm = time.perf_counter()
     try:
         llm      = LLMRouter.get("expert")
@@ -4382,7 +4600,7 @@ def agent_investigator(state: SystemState) -> dict:
     )
     logs.append(f"[Investigator] llm: findings={len(findings)}ch {t_llm_elapsed}s")
 
-    # ── Section completeness validation ───────────────────────────────────────
+    # ── Section completeness validation (6 required sections) ────────────────
     _find_lower = findings.lower()
     _missing_secs: list[str] = []
     for sec_name, patterns in _INV_REQUIRED.items():
@@ -4397,28 +4615,24 @@ def agent_investigator(state: SystemState) -> dict:
             "Agent_Investigator VALIDATION_FAILURE: missing=%r | findings=%dch iter=%d",
             _missing_secs, len(findings), iteration,
         )
-        logs.append(
-            f"[Investigator] VALIDATION_FAILURE: missing={_missing_secs} iter={iteration}"
-        )
+        logs.append(f"[Investigator] VALIDATION_FAILURE: missing={_missing_secs} iter={iteration}")
     else:
         logger.info(
-            "Agent_Investigator VALIDATION_OK — all 6 sections present | %dch iter=%d",
+            "Agent_Investigator VALIDATION_OK — all required sections present | %dch iter=%d",
             len(findings), iteration,
         )
-        logs.append(
-            f"[Investigator] VALIDATION_OK: findings={len(findings)}ch iter={iteration}"
-        )
+        logs.append(f"[Investigator] VALIDATION_OK: findings={len(findings)}ch iter={iteration}")
 
     elapsed = round(time.perf_counter() - t_start, 3)
     logs.append(
-        f"[Investigator] DONE: iter={iteration} findings={len(findings)}ch "
+        f"[Investigator] DONE: iter={iteration} findings={len(findings)}ch entities={entities} "
         f"missing={_missing_secs} | ret={t_ret_elapsed}s llm={t_llm_elapsed}s total={elapsed}s"
     )
     logger.info(
         "Agent_Investigator DONE — %.2fs (ret=%.2fs llm=%.2fs) | "
-        "findings=%dch iter=%d missing=%r",
+        "findings=%dch iter=%d entities=%r missing=%r",
         elapsed, t_ret_elapsed, t_llm_elapsed,
-        len(findings), iteration, _missing_secs,
+        len(findings), iteration, entities, _missing_secs,
     )
 
     return {
@@ -4428,15 +4642,16 @@ def agent_investigator(state: SystemState) -> dict:
         "review_status":            "PENDING",
         "metadata": {
             **(state.get("metadata") or {}),
-            "investigator_iteration":     iteration,
-            "investigator_elapsed_s":     elapsed,
-            "investigator_retrieval_s":   t_ret_elapsed,
-            "investigator_llm_s":         t_llm_elapsed,
+            "investigator_iteration":      iteration,
+            "investigator_elapsed_s":      elapsed,
+            "investigator_retrieval_s":    t_ret_elapsed,
+            "investigator_llm_s":          t_llm_elapsed,
             "investigator_findings_chars": len(findings),
-            "investigator_missing_secs":  _missing_secs,
-            "investigator_need_code":     need_code,
-            "investigator_biz_chars":     len(biz_ctx),
-            "investigator_src_chars":     len(src_ctx) if need_code else 0,
+            "investigator_missing_secs":   _missing_secs,
+            "investigator_need_code":      need_code,
+            "investigator_entities":       entities,
+            "investigator_biz_chars":      len(biz_ctx),
+            "investigator_src_chars":      len(src_ctx),
         },
     }
 
@@ -4446,41 +4661,55 @@ def agent_investigator(state: SystemState) -> dict:
 # =============================================================================
 
 _REVIEWER_SYSTEM = """\
-Bạn là chuyên gia kiểm định chất lượng độc lập cho các cuộc điều tra kỹ thuật.
+Bạn là chuyên gia kiểm định chất lượng điều tra kỹ thuật cho hệ thống Gift-Shop POS.
 
-Đánh giá kết quả điều tra so với báo cáo gốc và quyết định:
+Đánh giá theo thứ tự ưu tiên:
+  1. Báo cáo có tập trung đúng vào vấn đề người dùng không?
+  2. Mọi kết luận có bằng chứng từ KB/email không?
+  3. Không có hallucination (file/hàm bịa đặt) không?
+  4. Cấu trúc và minh bạch có đầy đủ không?
 
-PASS — Phân tích đầy đủ, cụ thể, dựa trên bằng chứng và có thể thực hiện được.
-REVISION_NEEDED — Phân tích có lỗ hổng nghiêm trọng hoặc quá mơ hồ.
+═══════════════════════════════════════════════════════
+TIÊU CHÍ PASS (TẤT CẢ phải đáp ứng):
+  ✓ Section 1 mô tả đúng vấn đề từ email — không thêm/sửa ý
+  ✓ Section 4 (AI Đã Kiểm tra) liệt kê cụ thể những nguồn đã search
+  ✓ Section 5 (Còn thiếu) thành thật về giới hạn của AI
+  ✓ Root Cause (nếu có) phải kèm evidence chain từ KB — không được suy diễn tự do
+  ✓ KHÔNG có tên file/hàm/module bịa đặt không xuất hiện trong KB context
+  ✓ Câu hỏi cho người dùng (nếu có) phải kèm lý do tại sao cần
 
-Tiêu chí PASS (TẤT CẢ phải đáp ứng):
-  ✓ Nguyên nhân gốc rễ được xác định với tên file/hàm/thành phần cụ thể
-  ✓ Bằng chứng từ KB được trích dẫn (không được chung chung)
-  ✓ Hướng khắc phục cụ thể, có thể thực hiện ngay (đánh số bước)
-  ✓ Mức độ rủi ro được đánh giá (THẤP/TRUNG BÌNH/CAO)
-  ✓ Phân tích phù hợp với vấn đề trong email gốc
-  ✓ Tất cả 6 section (## 1 đến ## 6) đều có nội dung thực
+TIÊU CHÍ REVISION_NEEDED (BẤT KỲ điều nào):
+  ✗ Báo cáo đi lệch khỏi vấn đề thực sự trong email — sa đà vào kiến trúc/module
+  ✗ Root Cause được viết khi không có evidence từ KB (suy đoán không có bằng chứng)
+  ✗ File/hàm cụ thể được nhắc đến nhưng không tìm thấy trong KB context đã cung cấp
+  ✗ email_category (bug_report, incident...) được dùng như tên module hoặc feature
+  ✗ Câu hỏi cho người dùng hỏi thứ đã có trong email
+  ✗ Thiếu Section 1, 2, 3, 4, hoặc 5 (6 sections tối thiểu bắt buộc)
+  ✗ Section 4 không liệt kê search trail
 
-Tiêu chí REVISION_NEEDED (BẤT KỲ điều nào):
-  ✗ Nguyên nhân mơ hồ ("có gì đó sai", "kiểm tra cấu hình", "xem lại code")
-  ✗ Không có trích dẫn file/hàm cụ thể từ KB — có vẻ bịa đặt
-  ✗ Hướng khắc phục quá chung ("sửa code", "kiểm tra lại")
-  ✗ Phân tích sai vấn đề hoặc không liên quan đến email gốc
-  ✗ Thiếu một trong 6 section bắt buộc
+═══════════════════════════════════════════════════════
+ĐIỂM SỐ (tổng 100):
+  user_focus          (20): Section 1 đúng vấn đề + Section 3 tác động phù hợp
+  search_transparency (15): Section 4 liệt kê rõ những gì đã tìm
+  evidence_quality    (20): Section 2 chỉ cite từ KB context thực; không bịa file/hàm
+  gap_honesty         (15): Section 5 thành thật về thiếu sót; Section 6 hỏi đúng
+  root_cause_discipline (20): Section 7/8 chỉ xuất hiện khi có evidence chain
+  structure           (10): 6 section bắt buộc đều có nội dung
 
 Output JSON hợp lệ (không markdown, không text thêm):
 {
   "verdict": "PASS" | "REVISION_NEEDED",
   "score": <0-100>,
   "section_scores": {
-    "root_cause": <0-20>,
-    "evidence": <0-20>,
-    "fix_steps": <0-20>,
-    "risk_assessment": <0-15>,
-    "completeness": <0-15>,
-    "relevance": <0-10>
+    "user_focus": <0-20>,
+    "search_transparency": <0-15>,
+    "evidence_quality": <0-20>,
+    "gap_honesty": <0-15>,
+    "root_cause_discipline": <0-20>,
+    "structure": <0-10>
   },
   "missing_sections": ["<tên section bị thiếu>"],
+  "hallucination_flags": ["<file/hàm được nhắc nhưng không có trong KB context>"],
   "feedback": "<Nếu REVISION_NEEDED: liệt kê từng điểm cụ thể phải sửa. Nếu PASS: chuỗi rỗng.>"
 }
 """
