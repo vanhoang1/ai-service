@@ -3249,22 +3249,36 @@ def _hr_classify_failure(
     if any(kw in iss_text for kw in _ctx_kw):
         categories.append("missing_context")
 
-    # Rule #7: if Technical_Analyst found ANY affected_modules, missing_module_info = False
-    affected = state.get("affected_modules") or []
-    ta        = state.get("technical_analysis") or {}
-    ta_files  = (ta.get("code_impact") or {}).get("affected_files") or []
-    has_modules = bool(affected) or bool(ta_files)
-    if not has_modules:
-        if not kb_resolved.get("modules_found"):
-            categories.append("missing_module_info")
-        # else: KB has module info — don't flag as missing
+    # ── PRIMARY GATE: repository_mapping decides if module info is "missing" ─────
+    # Req #2, #3, #7, #8:
+    # missing_module_info is ONLY valid when ALL conditions are true:
+    #   1. RepositoryMapping = NOT_FOUND  (system not in project repo)
+    #   2. scope_status = OUT_OF_SCOPE or UNKNOWN
+    #   3. Technical Analyst found no affected_files
+    #   4. No affected_modules in state
+    #   5. KB resolved no modules
+    # If ANY condition is absent → system is known → NEVER add missing_module_info
+    repo_mapping  = state.get("repository_mapping") or "FOUND"
+    scope_status  = state.get("scope_status") or "IN_SCOPE"
+    affected      = state.get("affected_modules") or []
+    ta            = state.get("technical_analysis") or {}
+    ta_files      = (ta.get("code_impact") or {}).get("affected_files") or []
+    kb_modules    = kb_resolved.get("modules_found") or []
+    has_modules   = bool(affected) or bool(ta_files) or bool(kb_modules)
 
-    # Rule #1/#7: suppress architecture_unknown if KB already has arch mapping
+    # repo_is_unknown only when explicitly NOT_FOUND or scope is OUT_OF_SCOPE
+    repo_is_unknown = (repo_mapping == "NOT_FOUND") or (scope_status == "OUT_OF_SCOPE")
+
+    if repo_is_unknown and not has_modules:
+        # Only permitted case: system genuinely not in project AND no modules found anywhere
+        categories.append("missing_module_info")
+    # ALL other cases: repository knows about this system → NEVER ask for module info
+    # (FOUND, PARTIAL, IN_SCOPE, or modules already identified by TA/state)
+
+    # architecture_unknown: same primary gate logic
     tc_conf = _ir_parse_confidence(tech_analysis.get("confidence", 0))
-    if not tech_analysis or tc_conf < 0.45:
-        if not kb_resolved.get("arch_found"):
-            categories.append("architecture_unknown")
-        # else: KB has architecture — don't flag as unknown
+    if repo_is_unknown and (not tech_analysis or tc_conf < 0.45) and not kb_resolved.get("arch_found"):
+        categories.append("architecture_unknown")
 
     if not root_causes or rc_overall_conf < 0.60:
         categories.append("low_confidence_root_cause")
@@ -3736,11 +3750,27 @@ def _hr_kb_auto_resolve(state: SystemState) -> dict:
     return resolved
 
 
-def _hr_should_auto_continue(ev_coverage: float, kb_resolved: dict) -> bool:
+def _hr_should_auto_continue(ev_coverage: float, kb_resolved: dict, state=None) -> bool:
     """
-    Rule #7: If ev_coverage >= 60% AND source code found AND architecture found,
-    continue automatically — suppress all module/arch questions to the human.
+    Suppress module/arch questions when internal sources already have the answer.
+
+    Req #5: If repository_mapping = FOUND → NEVER ask about modules/services/files
+    because the repository already answered. This is the highest-priority trigger.
+
+    Secondary trigger: ev_coverage >= 60% AND source code found AND architecture found.
     """
+    state = state or {}
+    repo_mapping = state.get("repository_mapping") or "FOUND"
+    scope        = state.get("scope_status") or "IN_SCOPE"
+
+    # Req #5: repository FOUND = all module questions are answered by definition
+    if repo_mapping == "FOUND" and scope != "OUT_OF_SCOPE":
+        return True
+
+    # Partial knowledge: suppress if coverage is good enough
+    if repo_mapping == "PARTIAL" and ev_coverage >= 60.0:
+        return True
+
     return (
         ev_coverage >= 60.0
         and kb_resolved.get("source_code_found", False)
@@ -4008,7 +4038,33 @@ def human_review(state: SystemState) -> dict:
     ev_coverage  = round(high_conf_ev / max(len(ev_list), 1) * 100, 1)
     overall      = round(0.25 * biz_score + 0.35 * tech_score + 0.40 * ev_coverage, 1)
 
-    can_conclude = ev_coverage >= 70.0 and len(missing_context) == 0 and len(missing_evidence) == 0
+    # ── State-driven can_conclude — Req #9, #10 ─────────────────────────────
+    # Priority: Repository Mapping > score thresholds > evidence coverage
+    # NEVER let text-parsed "missing_context" lists block a high-confidence conclusion
+    _repo_map   = state.get("repository_mapping") or "FOUND"
+    _scope_now  = state.get("scope_status") or "IN_SCOPE"
+    _repo_known = _repo_map in ("FOUND", "PARTIAL") and _scope_now != "OUT_OF_SCOPE"
+    _ta_files   = ((tech_analysis or {}).get("code_impact") or {}).get("affected_files") or []
+
+    # Req #9: no escalation when all thresholds met + repository known
+    _thresholds_met = (
+        overall     >= 80.0
+        and ev_coverage >= 80.0
+        and tech_score  >= 60.0
+        and biz_score   >= 60.0
+        and _repo_known
+    )
+    # Req #10: if upstream explicitly set can_conclude=True in state, trust it unconditionally
+    can_conclude = (
+        state.get("can_conclude") is True        # explicit upstream determination
+        or _thresholds_met                       # Req #9: all thresholds + repo known
+        or (
+            _repo_known                          # repo knows this system
+            and ev_coverage >= 70.0              # good evidence coverage
+            and rc_overall_conf >= 0.70          # strong root cause confidence
+            and bool(affected or _ta_files)      # at least one module identified
+        )
+    )
 
     confidence_analysis = {
         "business_understanding":  round(biz_score, 1),
@@ -4017,9 +4073,10 @@ def human_review(state: SystemState) -> dict:
         "overall_confidence":      overall,
         "can_conclude":            can_conclude,
         "reasoning": (
-            "Đủ điều kiện kết luận" if can_conclude else
-            f"Chưa đủ: evidence_coverage={ev_coverage:.0f}% (cần ≥70%), "
-            f"missing_context={len(missing_context)}, missing_evidence={len(missing_evidence)}"
+            f"Đủ điều kiện kết luận — repo={_repo_map} ev={ev_coverage:.0f}% overall={overall:.0f}"
+            if can_conclude else
+            f"Chưa đủ: ev={ev_coverage:.0f}% (cần ≥70%), repo={_repo_map}, "
+            f"rc_conf={rc_overall_conf:.0%}, overall={overall:.0f} (cần ≥80 khi repo FOUND)"
         ),
     }
 
@@ -4035,8 +4092,24 @@ def human_review(state: SystemState) -> dict:
             f"(original detection found 0)"
         )
 
+    # ── Req #10, #12: CONCLUDED → override all "missing" lists to empty ───────
+    # can_conclude=True means the AI has sufficient information to conclude.
+    # Any "missing" items at this point are noise — strip them to maintain consistency.
+    if can_conclude:
+        missing_context  = []
+        missing_evidence = []
+        # Also remove module/arch failure categories that are inconsistent with FOUND
+        failure_categories = [
+            c for c in failure_categories
+            if c not in ("missing_module_info", "architecture_unknown")
+        ]
+        logs.append(
+            f"[Human_Review] can_conclude=True — cleared missing_context, missing_evidence, "
+            f"stripped module/arch failure categories"
+        )
+
     # ── Rule #7 auto-continue check ───────────────────────────────────────────
-    auto_continue = _hr_should_auto_continue(ev_coverage, kb_resolved)
+    auto_continue = _hr_should_auto_continue(ev_coverage, kb_resolved, state=state)
     if auto_continue:
         logs.append(
             f"[Human_Review] Rule #7 AUTO-CONTINUE: ev_coverage={ev_coverage:.0f}% "
@@ -4102,7 +4175,19 @@ def human_review(state: SystemState) -> dict:
         else (questions_to_human[0]["question"] if questions_to_human else "Liên hệ team để cung cấp thêm thông tin")
     )
 
-    investigation_status = "NEED_MORE_INFORMATION" if not can_conclude else "ESCALATED"
+    # ── Req #10, #11: investigation_status MUST be consistent with can_conclude ──
+    # can_conclude=True CANNOT coexist with ESCALATED or NEED_MORE_INFORMATION.
+    # Only RUNTIME questions (logs, production data) are allowed when concluded.
+    if can_conclude:
+        _runtime_qs = [
+            q for q in questions_to_human
+            if q.get("category") in ("EVIDENCE", "RUNTIME", "VERIFICATION")
+        ]
+        investigation_status = "CONCLUDED" if not _runtime_qs else "NEED_RUNTIME_VERIFICATION"
+    elif questions_to_human:
+        investigation_status = "NEED_MORE_INFORMATION"
+    else:
+        investigation_status = "ESCALATED"
 
     # ── Hallucinations ────────────────────────────────────────────────────────
     hallucinations: list = []
@@ -4463,98 +4548,168 @@ def human_review(state: SystemState) -> dict:
 @traceable
 def consistency_validator(state: SystemState) -> dict:
     """
-    Req #8: Detect contradictions in the investigation state before final output.
+    Req #8, #12: Detect AND auto-fix contradictions before Agent_Reporter.
 
-    Checked contradictions:
-    - affected_modules != [] but missing_module_info in failure_categories
-    - Technical_Analyst found files but HR asks module questions
-    - repository FOUND + IN_SCOPE but HR asks for source/module info
-    - can_conclude=True but status=ESCALATED/NEED_MORE_INFO
-    - missing_context=[] but questions_to_human > 0
+    Detects:
+    1. affected_modules/ta_files exist but missing_module_info in failure_categories
+    2. Technical_Analyst found files but HR asks module/service questions
+    3. repository FOUND + IN_SCOPE but HR asks for source code / architecture
+    4. can_conclude=True but investigation_status = ESCALATED/NEED_MORE_INFORMATION
+    5. missing_context=[] but questions_to_human > 0 (ungrounded questions)
+    6. evidence_coverage high but missing_evidence list non-empty
+
+    Auto-fixes (Req #12):
+    - Removes missing_module_info from failure_categories when modules exist or repo FOUND
+    - Removes module/arch questions when repo FOUND or TA has files
+    - Corrects investigation_status when can_conclude=True
+    - Clears missing_evidence when evidence coverage is high
     """
     contradictions: list[str] = []
+    fixes_applied:  list[str] = []
 
     affected  = state.get("affected_modules") or []
     ta        = state.get("technical_analysis") or {}
     ta_files  = (ta.get("code_impact") or {}).get("affected_files") or []
-    hr_pkg    = state.get("human_review_package") or {}
-    questions = hr_pkg.get("questions_to_human") or []
-    fail_cats = hr_pkg.get("failure_categories") or []
     repo_map  = state.get("repository_mapping") or "FOUND"
     scope     = state.get("scope_status") or "IN_SCOPE"
 
-    # Check 1: Technical Analyst found modules → missing_module_info must be False
-    if (affected or ta_files) and "missing_module_info" in fail_cats:
+    # Work on a mutable copy of the HR package for auto-fixes
+    hr_pkg         = dict(state.get("human_review_package") or {})
+    fail_cats      = list(hr_pkg.get("failure_categories") or [])
+    questions      = list(hr_pkg.get("questions_to_human") or [])
+    missing_ctx    = list(hr_pkg.get("missing_context") or [])
+    missing_ev     = list(hr_pkg.get("missing_evidence") or [])
+    inv_status     = hr_pkg.get("investigation_status") or ""
+    conf_analysis  = dict(hr_pkg.get("confidence_analysis") or {})
+    can_conclude   = conf_analysis.get("can_conclude", False) or hr_pkg.get("can_conclude", False)
+    ev_coverage    = float(conf_analysis.get("evidence_coverage", 0.0))
+
+    repo_is_known  = repo_map in ("FOUND", "PARTIAL") and scope != "OUT_OF_SCOPE"
+
+    # ── Check 1 + Fix: modules exist → remove missing_module_info ─────────────
+    has_modules = bool(affected) or bool(ta_files) or bool(hr_pkg.get("kb_resolved_modules"))
+    if has_modules and "missing_module_info" in fail_cats:
         contradictions.append(
             f"CONTRADICTION: affected_modules={len(affected)} ta_files={len(ta_files)}"
             f" but 'missing_module_info' in failure_categories"
         )
+        fail_cats = [c for c in fail_cats if c != "missing_module_info"]
+        fixes_applied.append("removed missing_module_info (modules exist)")
 
-    # Check 2: TA found files but HR generates module/service questions
-    if ta_files:
-        module_qs = [
-            q for q in questions
-            if any(kw in (q.get("question") or "").lower()
-                   for kw in ("module nào", "service nào", "which module", "which service"))
-        ]
+    # ── Check 2 + Fix: repo FOUND → remove missing_module_info ───────────────
+    if repo_is_known and "missing_module_info" in fail_cats:
+        contradictions.append(
+            f"CONTRADICTION: repository_mapping={repo_map} scope={scope}"
+            f" but 'missing_module_info' in failure_categories"
+        )
+        fail_cats = [c for c in fail_cats if c != "missing_module_info"]
+        fixes_applied.append(f"removed missing_module_info (repo={repo_map})")
+
+    # ── Check 3 + Fix: TA found files → remove module/service questions ───────
+    _MODULE_KW = ("module nào", "service nào", "which module", "which service",
+                  "danh sách module", "list.*module", "file nào")
+    def _is_module_q(q: dict) -> bool:
+        text = (q.get("question") or "").lower()
+        return any(kw in text for kw in _MODULE_KW)
+
+    if ta_files or (repo_is_known and not (scope == "OUT_OF_SCOPE")):
+        module_qs = [q for q in questions if _is_module_q(q)]
         if module_qs:
             contradictions.append(
-                f"CONTRADICTION: Technical_Analyst identified {len(ta_files)} affected_files "
-                f"but Human_Review generated {len(module_qs)} module/service questions"
+                f"CONTRADICTION: ta_files={len(ta_files)} repo={repo_map}"
+                f" but {len(module_qs)} module/service question(s) in questions_to_human"
             )
+            questions = [q for q in questions if not _is_module_q(q)]
+            fixes_applied.append(f"removed {len(module_qs)} module/service question(s)")
 
-    # Check 3: repo FOUND + IN_SCOPE but HR asks for source code / architecture
-    if repo_map == "FOUND" and scope in ("IN_SCOPE", "PARTIAL") and questions:
-        arch_qs = [
-            q for q in questions
-            if any(kw in (q.get("question") or "").lower()
-                   for kw in ("source code", "kiến trúc", "architecture", "module nào",
-                               "service nào", "file nào"))
-        ]
+    # ── Check 4 + Fix: repo FOUND → remove arch/source-code questions ─────────
+    _ARCH_KW = ("source code", "kiến trúc", "architecture", "cấu trúc hệ thống")
+    def _is_arch_q(q: dict) -> bool:
+        text = (q.get("question") or "").lower()
+        return any(kw in text for kw in _ARCH_KW)
+
+    if repo_is_known:
+        arch_qs = [q for q in questions if _is_arch_q(q)]
         if arch_qs:
             contradictions.append(
-                f"CONTRADICTION: repository_mapping=FOUND scope={scope} but HR asks "
-                f"{len(arch_qs)} questions about source code / architecture"
+                f"CONTRADICTION: repository_mapping={repo_map} but "
+                f"{len(arch_qs)} architecture/source-code question(s) remain"
             )
+            questions = [q for q in questions if not _is_arch_q(q)]
+            fixes_applied.append(f"removed {len(arch_qs)} architecture question(s)")
 
-    # Check 4: investigation can conclude but status says otherwise
-    inv_status = hr_pkg.get("investigation_status") or ""
-    can_conclude = hr_pkg.get("can_conclude", False)
+    # ── Check 5 + Fix: can_conclude=True but status wrong ─────────────────────
     if can_conclude and inv_status in ("ESCALATED", "NEED_MORE_INFORMATION"):
         contradictions.append(
             f"CONTRADICTION: can_conclude=True but investigation_status='{inv_status}'"
         )
+        inv_status = "CONCLUDED"
+        fixes_applied.append(f"corrected investigation_status to CONCLUDED")
 
-    # Check 5: no missing_context but questions exist
-    missing_ctx = hr_pkg.get("missing_context") or []
-    if not missing_ctx and questions:
+    # ── Check 6 + Fix: evidence high but missing_evidence listed ──────────────
+    if ev_coverage >= 90.0 and missing_ev:
         contradictions.append(
-            f"CONTRADICTION: missing_context is empty but "
-            f"questions_to_human has {len(questions)} items — questions must be grounded"
+            f"CONTRADICTION: evidence_coverage={ev_coverage:.0f}% but "
+            f"missing_evidence has {len(missing_ev)} items"
         )
+        missing_ev = []
+        fixes_applied.append("cleared missing_evidence (evidence_coverage >= 90%)")
+
+    # ── Check 7: missing_context empty but questions exist (ungrounded) ────────
+    if not missing_ctx and questions and not can_conclude:
+        contradictions.append(
+            f"CONTRADICTION: missing_context=[] but questions_to_human has "
+            f"{len(questions)} items — questions must be grounded in missing context"
+        )
+        # Don't auto-fix this one — it's a data quality warning, not a logical error
 
     passed = not contradictions
 
+    # ── Apply fixes back to hr_pkg ─────────────────────────────────────────────
+    if fixes_applied:
+        hr_pkg["failure_categories"]      = fail_cats
+        hr_pkg["questions_to_human"]      = questions
+        hr_pkg["missing_context"]         = missing_ctx
+        hr_pkg["missing_evidence"]        = missing_ev
+        hr_pkg["investigation_status"]    = inv_status
+        hr_pkg["_consistency_fixes"]      = fixes_applied
+        hr_pkg["gap_counts"] = {
+            **hr_pkg.get("gap_counts", {}),
+            "questions":       len(questions),
+            "missing_context": len(missing_ctx),
+            "missing_evidence": len(missing_ev),
+        }
+        logger.info(
+            "[Consistency_Validator] auto-fixed %d issue(s): %s",
+            len(fixes_applied), fixes_applied,
+        )
+
     if contradictions:
         logger.warning(
-            "[Consistency_Validator] %d contradiction(s): %s",
+            "[Consistency_Validator] %d contradiction(s) detected+fixed: %s",
             len(contradictions), contradictions,
         )
     else:
         logger.info("[Consistency_Validator] PASSED — no contradictions")
 
-    return {
+    state_updates: dict = {
         "consistency_report": {
-            "passed":        passed,
-            "contradictions": contradictions,
-            "checked_at":    time.time(),
+            "passed":           passed,
+            "contradictions":   contradictions,
+            "fixes_applied":    fixes_applied,
+            "checked_at":       time.time(),
             "summary": (
                 f"PASSED ({len(affected)} modules, {len(ta_files)} TA files)"
                 if passed else
-                f"FAILED: {len(contradictions)} contradiction(s)"
+                f"FIXED {len(fixes_applied)} issue(s) from {len(contradictions)} contradiction(s)"
             ),
         }
     }
+    # Only update human_review_package if we actually changed something
+    if fixes_applied:
+        state_updates["human_review_package"] = hr_pkg
+
+    return state_updates
 
 
 # =============================================================================

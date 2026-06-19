@@ -160,9 +160,14 @@ class TestKBResolveFoundModules:
 
 class TestKBResolveNoModules:
     def test_missing_module_info_when_empty(self):
-        """If affected_modules and ta_files both empty, failure may include missing_module_info."""
+        """
+        Req #2: missing_module_info only when ALL conditions: NOT_FOUND + no modules + OUT_OF_SCOPE.
+        When repo=NOT_FOUND and no modules anywhere, failure must include missing_module_info.
+        """
         from agents.admin_subgraph import _hr_classify_failure
         state = _make_state(
+            repository_mapping="NOT_FOUND",
+            scope_status="OUT_OF_SCOPE",
             affected_modules=[],
             technical_analysis={"code_impact": {"affected_files": [], "confidence": 0.3}},
         )
@@ -376,3 +381,292 @@ class TestConsistencyValidator:
         result = consistency_validator(state)
         report = result.get("consistency_report") or {}
         assert report.get("passed") is True, f"Should pass: {report.get('contradictions')}"
+
+
+# =============================================================================
+# Session 3 — Case 5: can_conclude=True → status must be CONCLUDED, not ESCALATED
+# =============================================================================
+
+class TestCanConcludeStatusCorrected:
+    def test_consistency_validator_auto_fixes_status_when_can_conclude(self):
+        """
+        Req #10, #12: When can_conclude=True but status=ESCALATED,
+        consistency_validator must auto-fix → status=CONCLUDED.
+        """
+        from agents.admin_subgraph import consistency_validator
+        state = _make_state(
+            repository_mapping="FOUND",
+            scope_status="IN_SCOPE",
+            affected_modules=["services/order.py"],
+            global_review_score=86,
+            human_review_package={
+                "failure_categories":  [],
+                "questions_to_human":  [],
+                "missing_context":     [],
+                "missing_evidence":    [],
+                "investigation_status": "ESCALATED",      # BUG: should be CONCLUDED
+                "confidence_analysis": {
+                    "can_conclude":      True,             # Contradiction!
+                    "evidence_coverage": 100.0,
+                },
+                "gap_counts": {"questions": 0},
+            },
+        )
+        result = consistency_validator(state)
+        report = result.get("consistency_report") or {}
+
+        # Must detect the contradiction
+        assert not report.get("passed"), "should detect contradiction"
+
+        # Must auto-fix the hr_package
+        updated_pkg = result.get("human_review_package") or {}
+        assert updated_pkg.get("investigation_status") == "CONCLUDED", (
+            f"Expected CONCLUDED after auto-fix, got: {updated_pkg.get('investigation_status')}"
+        )
+        # fix must be logged
+        assert report.get("fixes_applied"), "Should report fixes applied"
+
+    def test_hr_classify_failure_does_not_set_module_flag_when_can_conclude(self):
+        """
+        Req #9: If overall≥80, evidence≥80, repo=FOUND → should not produce
+        missing_module_info in failure_categories even when score is low.
+        """
+        from agents.admin_subgraph import _hr_classify_failure
+        state = _make_state(
+            repository_mapping="FOUND",
+            scope_status="IN_SCOPE",
+            affected_modules=["services/order.py"],
+        )
+        cats = _hr_classify_failure(
+            state,
+            issues=[],
+            root_causes=["order processing fails"],
+            ev_list=[{"confidence": 0.9, "description": "order error in code"}],
+            tech_analysis={"code_impact": {"affected_files": ["services/order.py"]}, "confidence": 0.85},
+            score=86,
+            rc_overall_conf=0.85,
+            kb_resolved={"modules_found": ["services/order.py"], "arch_found": True},
+        )
+        assert "missing_module_info" not in cats, (
+            f"FOUND repo + modules found → missing_module_info must not appear, got: {cats}"
+        )
+
+
+# =============================================================================
+# Session 3 — Case 6: evidence=100% → missing_evidence must be empty
+# =============================================================================
+
+class TestHighEvidenceClearsEvidenceList:
+    def test_consistency_validator_clears_missing_evidence_at_100pct(self):
+        """
+        Req #12: When evidence_coverage >= 90%, missing_evidence list must be
+        auto-cleared by consistency_validator.
+        """
+        from agents.admin_subgraph import consistency_validator
+        state = _make_state(
+            repository_mapping="FOUND",
+            scope_status="IN_SCOPE",
+            human_review_package={
+                "failure_categories":  ["missing_evidence"],
+                "questions_to_human":  [],
+                "missing_context":     [],
+                "missing_evidence":    ["log file not provided"],   # BUG: evidence is 100%!
+                "investigation_status": "NEED_MORE_INFORMATION",
+                "confidence_analysis": {
+                    "can_conclude":      False,
+                    "evidence_coverage": 100.0,
+                },
+                "gap_counts": {"questions": 0},
+            },
+        )
+        result = consistency_validator(state)
+        report  = result.get("consistency_report") or {}
+        updated = result.get("human_review_package") or {}
+
+        assert not report.get("passed"), "Should detect contradiction"
+        assert updated.get("missing_evidence") == [], (
+            "missing_evidence must be auto-cleared at evidence_coverage=100%"
+        )
+        assert report.get("fixes_applied"), "Should log fix"
+
+    def test_missing_evidence_unchanged_at_low_coverage(self):
+        """
+        When evidence_coverage < 90%, missing_evidence list must be preserved.
+        """
+        from agents.admin_subgraph import consistency_validator
+        state = _make_state(
+            repository_mapping="NOT_FOUND",
+            scope_status="OUT_OF_SCOPE",
+            human_review_package={
+                "failure_categories":  ["missing_evidence"],
+                "questions_to_human":  [],
+                "missing_context":     ["Need runtime info"],
+                "missing_evidence":    ["log file not provided"],
+                "investigation_status": "NEED_MORE_INFORMATION",
+                "confidence_analysis": {
+                    "can_conclude":      False,
+                    "evidence_coverage": 45.0,   # Low → must NOT clear
+                },
+                "gap_counts": {},
+            },
+        )
+        result = consistency_validator(state)
+        updated = result.get("human_review_package") or {}
+        # If no fix was applied for evidence, the field should be unchanged (or missing from updates)
+        if "missing_evidence" in updated:
+            assert len(updated["missing_evidence"]) > 0, (
+                "missing_evidence must NOT be cleared at low evidence coverage"
+            )
+
+
+# =============================================================================
+# Session 3 — Case 7: module_count >= 1 → no module question generated
+# =============================================================================
+
+class TestSingleModuleSuppressesModuleQuestion:
+    def test_repo_found_suppresses_module_questions_via_classify(self):
+        """
+        Req #2, #3: When repository_mapping=FOUND (even without affected_modules set),
+        _hr_classify_failure must not produce missing_module_info.
+        """
+        from agents.admin_subgraph import _hr_classify_failure
+        state = _make_state(
+            repository_mapping="FOUND",
+            scope_status="IN_SCOPE",
+            affected_modules=[],       # no modules explicitly set in state
+            technical_analysis=None,   # TA didn't run yet
+        )
+        cats = _hr_classify_failure(
+            state,
+            issues=[],
+            root_causes=[],
+            ev_list=[],
+            tech_analysis={},
+            score=40,
+            rc_overall_conf=0.3,
+            kb_resolved={"modules_found": [], "arch_found": False},
+        )
+        assert "missing_module_info" not in cats, (
+            f"repo=FOUND → missing_module_info must never appear, got: {cats}"
+        )
+
+    def test_consistency_validator_removes_module_question_when_repo_found(self):
+        """
+        Req #7, #12: When repo=FOUND, consistency_validator must remove any
+        questions about modules/services from questions_to_human.
+        """
+        from agents.admin_subgraph import consistency_validator
+        state = _make_state(
+            repository_mapping="FOUND",
+            scope_status="IN_SCOPE",
+            affected_modules=["services/order.py"],
+            human_review_package={
+                "failure_categories":  ["missing_module_info"],
+                "questions_to_human":  [
+                    {"question": "Module nào xử lý đơn hàng?", "category": "CONTEXT"},
+                    {"question": "Cung cấp log lỗi?",           "category": "EVIDENCE"},
+                ],
+                "missing_context":     [],
+                "missing_evidence":    [],
+                "investigation_status": "NEED_MORE_INFORMATION",
+                "confidence_analysis": {"can_conclude": False, "evidence_coverage": 60.0},
+                "gap_counts": {},
+            },
+        )
+        result = consistency_validator(state)
+        updated = result.get("human_review_package") or {}
+        qs = updated.get("questions_to_human") or []
+
+        # "Module nào" question must have been removed
+        module_qs = [q for q in qs if "module nào" in (q.get("question") or "").lower()]
+        assert not module_qs, (
+            f"repo=FOUND: module questions must be removed, remaining: {qs}"
+        )
+        # Evidence question (log lỗi) must survive
+        evidence_qs = [q for q in qs if "log" in (q.get("question") or "").lower()]
+        assert evidence_qs, "Evidence questions (log) should be preserved"
+
+
+# =============================================================================
+# Session 3 — Case 8: RepositoryMapping=FOUND → failure_categories excludes missing_module_info
+# =============================================================================
+
+class TestRepositoryFoundExcludesModuleFlag:
+    def test_classify_failure_repo_found_no_module_flag(self):
+        """
+        Req #5, #8: FOUND repo → _hr_classify_failure must never emit missing_module_info,
+        regardless of whether affected_modules list is populated.
+        """
+        from agents.admin_subgraph import _hr_classify_failure
+        for affected in ([], ["services/order.py"], ["A", "B", "C"]):
+            state = _make_state(
+                repository_mapping="FOUND",
+                scope_status="IN_SCOPE",
+                affected_modules=affected,
+            )
+            cats = _hr_classify_failure(
+                state,
+                issues=[],
+                root_causes=[],
+                ev_list=[],
+                tech_analysis={},
+                score=60,
+                rc_overall_conf=0.5,
+                kb_resolved={"modules_found": [], "arch_found": False},
+            )
+            assert "missing_module_info" not in cats, (
+                f"affected={affected}: repo=FOUND → missing_module_info must not appear, got: {cats}"
+            )
+
+    def test_classify_failure_not_found_no_modules_emits_flag(self):
+        """
+        Inverse: repo=NOT_FOUND AND no modules anywhere → missing_module_info allowed.
+        """
+        from agents.admin_subgraph import _hr_classify_failure
+        state = _make_state(
+            repository_mapping="NOT_FOUND",
+            scope_status="OUT_OF_SCOPE",
+            affected_modules=[],
+        )
+        cats = _hr_classify_failure(
+            state,
+            issues=[],
+            root_causes=[],
+            ev_list=[],
+            tech_analysis={},
+            score=30,
+            rc_overall_conf=0.1,
+            kb_resolved={"modules_found": [], "arch_found": False},
+        )
+        assert "missing_module_info" in cats, (
+            f"NOT_FOUND + no modules → must have missing_module_info, got: {cats}"
+        )
+
+    def test_consistency_validator_removes_module_flag_when_repo_found(self):
+        """
+        Req #12: consistency_validator auto-removes missing_module_info from
+        failure_categories when repository_mapping=FOUND.
+        """
+        from agents.admin_subgraph import consistency_validator
+        state = _make_state(
+            repository_mapping="FOUND",
+            scope_status="IN_SCOPE",
+            affected_modules=[],
+            human_review_package={
+                "failure_categories":  ["missing_module_info", "missing_evidence"],
+                "questions_to_human":  [],
+                "missing_context":     [],
+                "missing_evidence":    ["log"],
+                "investigation_status": "NEED_MORE_INFORMATION",
+                "confidence_analysis": {"can_conclude": False, "evidence_coverage": 50.0},
+                "gap_counts": {},
+            },
+        )
+        result = consistency_validator(state)
+        updated = result.get("human_review_package") or {}
+        fail_cats = updated.get("failure_categories") or []
+        assert "missing_module_info" not in fail_cats, (
+            f"repo=FOUND: missing_module_info must be removed, got: {fail_cats}"
+        )
+        # missing_evidence (unrelated) must survive
+        assert "missing_evidence" in fail_cats, "missing_evidence must be preserved"
