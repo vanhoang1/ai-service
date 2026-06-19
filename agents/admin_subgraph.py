@@ -2295,11 +2295,48 @@ def technical_analyst(state: SystemState) -> dict:
             affected_modules, handler_output (business context)
     Output: technical_analysis dict
     """
-    t_start  = time.perf_counter()
-    cat      = state.get("email_category", "other")
+    t_start   = time.perf_counter()
+    cat       = state.get("email_category", "other")
     raw_email = state.get("raw_email", "")
-    modules  = state.get("affected_modules") or []
+    modules   = state.get("affected_modules") or []
     logs: list[str] = []
+
+    # ── Knowledge Boundary Gate ───────────────────────────────────────────────
+    # Skip when referenced systems are not in the project repository to prevent
+    # hallucinated file/function names for systems we have no source code for.
+    repository_mapping = state.get("repository_mapping") or "FOUND"
+    if repository_mapping == "NOT_FOUND":
+        unknown_ents = state.get("unknown_entities") or []
+        logger.info(
+            "Technical_Analyst SKIPPED — repository_mapping=NOT_FOUND unknown=%s",
+            unknown_ents,
+        )
+        return {
+            "technical_analysis": {
+                "status": "SKIPPED",
+                "reason": "SYSTEM_NOT_FOUND_IN_REPOSITORY",
+                "code_impact": {
+                    "affected_files":      [],
+                    "affected_functions":  [],
+                    "change_complexity":   "unknown",
+                    "description":         (
+                        "Phân tích kỹ thuật bị bỏ qua: hệ thống được đề cập không tồn tại "
+                        "trong repository dự án."
+                        + (f" Unknown systems: {', '.join(unknown_ents)}" if unknown_ents else "")
+                    ),
+                },
+                "arch_impact":     {"components_affected": [], "integration_points": [], "description": ""},
+                "perf_impact":     {"risk_level": "unknown", "description": ""},
+                "security_impact": {"risk_level": "unknown", "vulnerabilities": [], "description": ""},
+                "technical_debt":  "N/A",
+                "testing_required": [],
+                "confidence":      0.0,
+            },
+            "investigation_logs": [
+                f"[Technical_Analyst] SKIPPED — repository_mapping=NOT_FOUND"
+                + (f" — unknown systems: {unknown_ents}" if unknown_ents else "")
+            ],
+        }
 
     # Build search query
     ctx_parts = [raw_email[:200]]
@@ -2609,6 +2646,44 @@ def root_cause_analyzer(state: SystemState) -> dict:
     handler_out   = state.get("handler_output") or ""
     mode          = "REVISION" if retry_count > 0 else "INITIAL"
     logs: list[str] = []
+
+    # ── Knowledge Boundary Gate ───────────────────────────────────────────────
+    # Root cause cannot be determined when the referenced system is not in the
+    # project repository — returning UNKNOWN prevents hallucinated root causes.
+    repository_mapping = state.get("repository_mapping") or "FOUND"
+    if repository_mapping == "NOT_FOUND":
+        unknown_ents = state.get("unknown_entities") or []
+        logger.info(
+            "Root_Cause_Analyzer SKIPPED — repository_mapping=NOT_FOUND unknown=%s",
+            unknown_ents,
+        )
+        return {
+            "root_causes": [
+                {
+                    "id":                  "rc1",
+                    "cause":               (
+                        "UNKNOWN — hệ thống/module được đề cập không tồn tại "
+                        "trong repository dự án."
+                        + (f" Unrecognized systems: {', '.join(unknown_ents)}" if unknown_ents else "")
+                    ),
+                    "confidence":          0.0,
+                    "supporting_evidence": [],
+                    "fix_suggestion":      (
+                        "Cần xác định và cung cấp source code / tài liệu cho hệ thống: "
+                        + (", ".join(unknown_ents) if unknown_ents else "(không xác định được)")
+                        + " trước khi có thể phân tích root cause."
+                    ),
+                    "priority":            "unknown",
+                    "category":            "external",
+                }
+            ],
+            "root_cause_confidence": 0.0,
+            "affected_modules":      affected,
+            "investigation_logs": [
+                f"[Root_Cause_Analyzer] SKIPPED — repository_mapping=NOT_FOUND"
+                + (f" — unknown systems: {unknown_ents}" if unknown_ents else "")
+            ],
+        }
 
     logger.info("Root_Cause_Analyzer START — cat=%s mode=%s retry=%d", cat, mode, retry_count)
     logs.append(f"[Root_Cause_Analyzer] START cat={cat} mode={mode} retry={retry_count}")

@@ -168,11 +168,17 @@ class SystemState(TypedDict, total=False):
     revision_target:          Optional[str]        # Global_Reviewer → which node to re-run on retry
 
     # ── Knowledge Boundary Validator ─────────────────────────────────────────
-    scope_status:     Optional[str]    # "IN_SCOPE" | "PARTIAL" | "OUT_OF_SCOPE"
-    entity_coverage:  Optional[float]  # 0.0-100.0 — % of email entities found in project KB
-    known_entities:   list[str]        # entities matched in project catalog
-    unknown_entities: list[str]        # entities NOT found in project catalog
-    boundary_report:  Optional[dict]   # full structured boundary check result
+    scope_status:       Optional[str]    # "IN_SCOPE" | "PARTIAL" | "OUT_OF_SCOPE"
+    entity_coverage:    Optional[float]  # 0.0-100.0 — % of email entities found in project KB
+    known_entities:     list[str]        # entities matched in project catalog
+    unknown_entities:   list[str]        # entities NOT found in project catalog
+    boundary_report:    Optional[dict]   # full structured boundary check result
+
+    # ── Repository Mapping (technical gate — downstream of boundary check) ────
+    repository_mapping:   Optional[str]    # "FOUND" | "PARTIAL" | "NOT_FOUND"
+    system_exists:        Optional[bool]   # True if primary system found in catalog
+    mapping_confidence:   Optional[float]  # 0.0-1.0
+    boundary_reason:      Optional[str]    # explanation for mapping decision
 
     # ── Shared diagnostics ────────────────────────────────────────────────────
     error_message:  Optional[str]

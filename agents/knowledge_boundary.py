@@ -409,6 +409,54 @@ def _build_result(
 
 
 # =============================================================================
+# REPOSITORY MAPPING
+# =============================================================================
+
+def _compute_repository_mapping(
+    known: list[str],
+    unknown: list[str],
+) -> tuple[str, float, str]:
+    """
+    Compute repository_mapping from entity catalog results.
+
+    FOUND     : coverage >= 80% — all or most referenced systems are in project
+    PARTIAL   : coverage 50-80% — some systems found, some unrecognized
+    NOT_FOUND : coverage < 50%  — referenced systems are mostly not in project
+
+    Used as a technical gate: Technical_Analyst and Root_Cause_Analyzer are
+    skipped when NOT_FOUND to prevent hallucinated analysis.
+    """
+    total = len(known) + len(unknown)
+    if total == 0:
+        return "FOUND", 1.0, "No specific systems detected — assuming project scope"
+
+    if not unknown:
+        return "FOUND", 1.0, f"All {len(known)} detected entities found in project catalog"
+
+    if not known:
+        top = ", ".join(unknown[:3])
+        return (
+            "NOT_FOUND",
+            1.0,
+            f"0/{total} entities found in project catalog — unrecognized systems: {top}",
+        )
+
+    coverage = len(known) / total
+    if coverage >= 0.8:
+        return "FOUND", coverage, f"{len(known)}/{total} entities matched in project catalog"
+    if coverage >= 0.5:
+        missing = ", ".join(unknown[:3])
+        return "PARTIAL", coverage, f"{len(known)}/{total} entities matched; unrecognized: {missing}"
+
+    missing = ", ".join(unknown[:5])
+    return (
+        "NOT_FOUND",
+        1.0 - coverage,
+        f"Only {len(known)}/{total} entities in project catalog; unrecognized systems: {missing}",
+    )
+
+
+# =============================================================================
 # LANGGRAPH NODE
 # =============================================================================
 
@@ -420,11 +468,15 @@ def knowledge_boundary_validator(state: SystemState) -> dict:
     """
     if not BOUNDARY_ENABLED:
         return {
-            "scope_status":     "IN_SCOPE",
-            "entity_coverage":  100.0,
-            "known_entities":   [],
-            "unknown_entities": [],
-            "boundary_report":  {"note": "Boundary validator disabled"},
+            "scope_status":       "IN_SCOPE",
+            "entity_coverage":    100.0,
+            "known_entities":     [],
+            "unknown_entities":   [],
+            "boundary_report":    {"note": "Boundary validator disabled"},
+            "repository_mapping": "FOUND",
+            "system_exists":      True,
+            "mapping_confidence": 1.0,
+            "boundary_reason":    "Boundary validator disabled — assuming FOUND",
         }
 
     raw = state.get("raw_email", "") or ""
@@ -438,14 +490,18 @@ def knowledge_boundary_validator(state: SystemState) -> dict:
     known    = result["known_entities"]
     unknown  = result["unknown_entities"]
 
+    # Repository mapping — technical gate for Technical_Analyst / Root_Cause_Analyzer
+    repo_mapping, mapping_conf, boundary_reason = _compute_repository_mapping(known, unknown)
+    system_exists = repo_mapping == "FOUND"
+
     logger.info("[Boundary] Extracted entities: %s",    result["all_entities"])
     logger.info("[Boundary] Known entities:     %s",    known)
     logger.info("[Boundary] Unknown entities:   %s",    unknown)
-    logger.info("[Boundary] Coverage=%.1f%%  Scope=%s  elapsed=%.4fs",
-                coverage, scope, elapsed)
+    logger.info("[Boundary] Coverage=%.1f%%  Scope=%s  RepositoryMapping=%s  elapsed=%.4fs",
+                coverage, scope, repo_mapping, elapsed)
 
     log_entry = (
-        f"[Boundary] Coverage={coverage:.0f}%  Scope={scope}"
+        f"[Boundary] Coverage={coverage:.0f}%  Scope={scope}  RepositoryMapping={repo_mapping}"
         + (f"  unknown={unknown}" if unknown else "")
     )
 
@@ -455,6 +511,10 @@ def knowledge_boundary_validator(state: SystemState) -> dict:
         "known_entities":     known,
         "unknown_entities":   unknown,
         "boundary_report":    result["boundary_report"],
+        "repository_mapping": repo_mapping,
+        "system_exists":      system_exists,
+        "mapping_confidence": round(mapping_conf, 3),
+        "boundary_reason":    boundary_reason,
         "investigation_logs": [log_entry],
     }
 
