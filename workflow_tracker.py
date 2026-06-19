@@ -353,19 +353,31 @@ body {
 .s-completed .sb-timer { color: #3fb950; }
 .s-failed    .sb-timer { color: #f85149; }
 
-/* ── Workflow row ──────────────────────────────────────────────────────── */
-.wf-row {
-  display: flex; align-items: flex-start; justify-content: center;
-  padding: 2px 0 0; flex-shrink: 0;
-}
-
-/* ── Node ──────────────────────────────────────────────────────────────── */
-.wf-node {
+/* ── Workflow container — two-row layout (icons+arrows / labels) ──────────── */
+.wf-container {
   display: flex; flex-direction: column; align-items: center;
-  cursor: pointer; user-select: none; flex-shrink: 0; width: 68px;
+  flex-shrink: 0; padding: 2px 0 0;
 }
-/* Hover lifts only the icon — arrow container is a sibling so it never shifts */
-.wf-node:hover .nc-wrap { transform: translateY(-2px); }
+/* Icon row: icons + arrows in one fixed-height row → arrows always at icon center */
+.wf-icon-row { display: flex; align-items: center; justify-content: center; }
+/* Label row: below icons — height variation here NEVER shifts the arrows above */
+.wf-label-row { display: flex; justify-content: center; margin-top: 5px; }
+
+/* ── Icon cell (one per node — lives in .wf-icon-row) ─────────────────────── */
+.wf-icon-cell {
+  width: 68px; height: 50px;
+  display: flex; align-items: center; justify-content: center;
+  cursor: pointer; user-select: none; flex-shrink: 0;
+}
+.wf-icon-cell:hover .nc-wrap { transform: translateY(-2px); }
+/* ── Label cell (one per node — lives in .wf-label-row) ───────────────────── */
+.wf-label-cell {
+  width: 68px;
+  display: flex; flex-direction: column; align-items: center;
+  cursor: pointer; user-select: none; flex-shrink: 0;
+}
+/* Spacer in label row — same width as .wf-arrow so labels stay under their icons */
+.wf-label-spacer { flex: 0 0 28px; }
 .nc-wrap {
   position: relative; width: 50px; height: 50px; flex-shrink: 0;
   transition: transform .18s ease;
@@ -376,21 +388,21 @@ body {
   display: flex; align-items: center; justify-content: center; font-size: 19px;
   transition: border-color .3s, background .3s, box-shadow .3s;
 }
-.wf-node.running .nc {
+.wf-icon-cell.running .nc {
   border-color: #f59e0b;
   background: radial-gradient(ellipse, #1f1a06 0%, #161b22 70%);
   animation: nodePulse 2s ease-in-out infinite;
 }
-.wf-node.completed .nc { border-color: #3fb950; background: #0b1f10; }
-.wf-node.failed   .nc  { border-color: #f85149; background: #1f0b0b; }
-.wf-node.selected .nc  { outline: 2px solid #58a6ff; outline-offset: 3px; }
+.wf-icon-cell.completed .nc { border-color: #3fb950; background: #0b1f10; }
+.wf-icon-cell.failed   .nc  { border-color: #f85149; background: #1f0b0b; }
+.wf-icon-cell.selected .nc  { outline: 2px solid #58a6ff; outline-offset: 3px; }
 
 /* Outer glow ring */
 .nc-glow {
   position: absolute; inset: -5px; border-radius: 50%;
   border: 1.5px solid transparent; pointer-events: none;
 }
-.wf-node.running .nc-glow {
+.wf-icon-cell.running .nc-glow {
   border-color: rgba(245,158,11,.35);
   animation: glowPulse 2s ease-in-out infinite;
 }
@@ -400,7 +412,7 @@ body {
   position: absolute; inset: 0; border-radius: 50%;
   opacity: 0; pointer-events: none; transition: opacity .3s;
 }
-.wf-node.running .nc-spin { opacity: 1; }
+.wf-icon-cell.running .nc-spin { opacity: 1; }
 .nc-spin svg { position: absolute; top: -3px; left: -3px; width: 56px; height: 56px; }
 .spin-arc {
   fill: none; stroke: #f59e0b; stroke-width: 1.5; stroke-linecap: round;
@@ -417,27 +429,30 @@ body {
   display: none; align-items: center; justify-content: center;
   font-size: 7px; color: #0d1117; font-weight: 900; z-index: 2;
 }
-.wf-node.completed .nc-check { display: flex; }
+.wf-icon-cell.completed .nc-check { display: flex; }
 
 .nl {
-  margin-top: 4px; font-size: 9px; font-weight: 500;
-  text-align: center; color: #484f58; line-height: 1.3; max-width: 66px;
-  height: 24px; overflow: hidden;   /* fixed 2-line height — NodeContainer stays uniform */
+  font-size: 9px; font-weight: 500;
+  text-align: center; color: #484f58; line-height: 1.2; max-width: 66px;
+  height: 22px; overflow: hidden;
 }
-.wf-node.running  .nl { color: #f59e0b; font-weight: 700; }
-.wf-node.completed .nl { color: #3fb950; }
-.wf-node.failed   .nl  { color: #f85149; }
-.nd { font-size: 8px; font-family: monospace; color: #30363d; margin-top: 1px; min-height: 10px; }
-.wf-node.running .nd  { color: #b45309; }
-.wf-node.completed .nd{ color: #3fb95066; }
+.wf-label-cell.running  .nl { color: #f59e0b; font-weight: 700; }
+.wf-label-cell.completed .nl { color: #3fb950; }
+.wf-label-cell.failed   .nl  { color: #f85149; }
+.nd {
+  font-size: 8px; font-family: monospace; color: #30363d;
+  margin-top: 2px; height: 10px; line-height: 10px; overflow: hidden;
+  white-space: nowrap;
+}
+.wf-label-cell.running .nd  { color: #b45309; }
+.wf-label-cell.completed .nd{ color: #3fb95066; }
 .nsbar { width: 36px; height: 2px; background: #21262d; border-radius: 1px; margin-top: 2px; overflow: hidden; display: none; }
 .nsfill { height: 100%; background: #f59e0b; border-radius: 1px; transition: width .5s ease; }
-.wf-node.completed .nsfill { background: #3fb950; }
+.wf-label-cell.completed .nsfill { background: #3fb950; }
 
-/* ── Arrow wrapper — height = icon height so the line centers with icon ─── */
+/* ── Arrow — fixed width; .wf-icon-row align-items:center does the centering ── */
 .wf-arrow {
-  height: 50px;          /* matches nc-wrap exactly */
-  flex: 0 0 auto;
+  flex: 0 0 28px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -535,7 +550,7 @@ body {
   <span id="sb-timer" class="sb-timer" style="visibility:hidden">0s</span>
 </div>
 
-<div id="wf-row" class="wf-row"></div>
+<div id="wf-container" class="wf-container"></div>
 
 <div id="dp" class="dp"><div class="dp-empty">⏳ Đang khởi tạo…</div></div>
 
@@ -560,14 +575,22 @@ let runTs   = null;
 
 /* ── 1. Build skeleton immediately — no white screen ─────────────────────── */
 (function buildSkeleton() {
-  const row = document.getElementById('wf-row');
+  const container = document.getElementById('wf-container');
+  const iconRow   = document.createElement('div');
+  iconRow.id = 'wf-icon-row'; iconRow.className = 'wf-icon-row';
+  const labelRow  = document.createElement('div');
+  labelRow.id = 'wf-label-row'; labelRow.className = 'wf-label-row';
+  container.appendChild(iconRow);
+  container.appendChild(labelRow);
+
   NODE_ORDER.forEach(function(id, i) {
     const m = NODE_META[id];
-    const nd = document.createElement('div');
-    nd.id = 'n-' + id;
-    nd.className = 'wf-node pending';
-    nd.onclick = function() { toggleSel(id); };
-    nd.innerHTML =
+
+    /* icon cell — goes into iconRow */
+    const ic = document.createElement('div');
+    ic.id = 'n-' + id; ic.className = 'wf-icon-cell pending';
+    ic.onclick = function() { toggleSel(id); };
+    ic.innerHTML =
       '<div class="nc-wrap">' +
         '<div class="nc-glow"></div>' +
         '<div class="nc">' + m.icon + '</div>' +
@@ -575,22 +598,33 @@ let runTs   = null;
           '<circle class="spin-arc" cx="28" cy="28" r="23"/>' +
         '</svg></div>' +
         '<div class="nc-check">✓</div>' +
-      '</div>' +
+      '</div>';
+    iconRow.appendChild(ic);
+
+    /* label cell — goes into labelRow */
+    const lc = document.createElement('div');
+    lc.id = 'lbl-' + id; lc.className = 'wf-label-cell pending';
+    lc.onclick = function() { toggleSel(id); };
+    lc.innerHTML =
       '<div class="nl">' + m.label + '</div>' +
       '<div id="nd-' + id + '" class="nd"></div>' +
       '<div class="nsbar" id="nsbar-' + id + '">' +
         '<div class="nsfill" id="nsfill-' + id + '" style="width:0%"></div>' +
       '</div>';
-    row.appendChild(nd);
+    labelRow.appendChild(lc);
+
     if (i < NODE_ORDER.length - 1) {
-      const arrow = document.createElement('div');
-      arrow.className = 'wf-arrow';
+      /* arrow in iconRow */
+      const aw = document.createElement('div');
+      aw.className = 'wf-arrow';
       const e = document.createElement('div');
-      e.id = 'e-' + id;
-      e.className = 'wf-edge';
+      e.id = 'e-' + id; e.className = 'wf-edge';
       e.innerHTML = '<div class="edge-dot"></div>';
-      arrow.appendChild(e);
-      row.appendChild(arrow);
+      aw.appendChild(e); iconRow.appendChild(aw);
+      /* spacer in labelRow — same width as .wf-arrow so labels align under icons */
+      const sp = document.createElement('div');
+      sp.className = 'wf-label-spacer';
+      labelRow.appendChild(sp);
     }
   });
 })();
@@ -615,14 +649,16 @@ function esc(s) {
 
 /* ── 2. Targeted node update — no full rerender ──────────────────────────── */
 function updateNodeEl(id, nd) {
-  const el    = document.getElementById('n-' + id);
-  const durEl = document.getElementById('nd-' + id);
-  const sbar  = document.getElementById('nsbar-' + id);
+  const el    = document.getElementById('n-'   + id);
+  const lblEl = document.getElementById('lbl-' + id);
+  const durEl = document.getElementById('nd-'  + id);
+  const sbar  = document.getElementById('nsbar-'  + id);
   const sfill = document.getElementById('nsfill-' + id);
   if (!el) return;
-  let cls = 'wf-node ' + (nd ? nd.status : 'pending');
-  if (selNode === id) cls += ' selected';
-  el.className = cls;
+  const status = nd ? nd.status : 'pending';
+  const sel    = selNode === id ? ' selected' : '';
+  el.className    = 'wf-icon-cell '  + status + sel;
+  if (lblEl) lblEl.className = 'wf-label-cell ' + status + sel;
   if (nd) {
     durEl.textContent = nd.duration_ms != null ? fmtMs(nd.duration_ms)
                       : nd.status === 'running' ? '…' : '';
@@ -733,11 +769,11 @@ function refreshDetail() {
 function toggleSel(id) {
   selNode = (selNode === id) ? null : id;
   NODE_ORDER.forEach(function(nid) {
-    const el = document.getElementById('n-' + nid);
-    if (el) {
-      if (nid === selNode) el.classList.add('selected');
-      else el.classList.remove('selected');
-    }
+    const el    = document.getElementById('n-'   + nid);
+    const lblEl = document.getElementById('lbl-' + nid);
+    const sel   = nid === selNode;
+    if (el)    el.classList.toggle('selected', sel);
+    if (lblEl) lblEl.classList.toggle('selected', sel);
   });
   refreshDetail();
 }
