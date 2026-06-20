@@ -670,3 +670,79 @@ class TestRepositoryFoundExcludesModuleFlag:
         )
         # missing_evidence (unrelated) must survive
         assert "missing_evidence" in fail_cats, "missing_evidence must be preserved"
+
+
+# =============================================================================
+# Regression: email_category MUST NEVER appear in user-facing question text
+# =============================================================================
+
+class TestEmailCategoryNeverUsedAsFeatureName:
+    """
+    Regression tests for the bug where Human Review generated questions like
+    "Danh sách module xử lý 'tính năng loại bug_report'?".
+
+    Root cause: `_hr_build_questions` used `f"tính năng loại {email_category}"`
+    as a fallback topic when `feature_summary` was empty (e.g., for bug_report
+    emails where Feature_Analyst never runs).
+
+    Fix: `_derive_business_topic()` — priority chain that NEVER reads email_category.
+    """
+
+    def test_scrub_removes_leaked_category_pattern(self):
+        """_scrub_email_cat_labels must erase 'tính năng loại bug_report' variants."""
+        from agents.admin_subgraph import _scrub_email_cat_labels
+        cases = [
+            "tính năng loại bug_report",
+            "tính năng loại feature_request",
+            "xử lý 'bug_report'",
+            "loại bug_report trong hệ thống",
+        ]
+        for text in cases:
+            result = _scrub_email_cat_labels(text)
+            for cat in ("bug_report", "feature_request", "support_request"):
+                assert cat not in result, (
+                    f"_scrub_email_cat_labels left '{cat}' in: {result!r} (input: {text!r})"
+                )
+
+    def test_derive_business_topic_uses_entity_terms_not_category(self):
+        """
+        bug_report email + no feature_summary → topic = entity_query_terms, never email_category.
+        """
+        from agents.admin_subgraph import _derive_business_topic
+        state = _make_state(
+            email_category="bug_report",
+            feature_summary="",
+            entity_query_terms=["FREX", "đơn hàng", "tracking"],
+        )
+        topic = _derive_business_topic(state)
+        # Must use entity terms
+        assert "FREX" in topic or "đơn hàng" in topic, (
+            f"Expected entity terms in topic, got: {topic!r}"
+        )
+        # Must NOT contain raw category codes
+        for cat in ("bug_report", "feature_request", "support_request", "business_request"):
+            assert cat not in topic, (
+                f"_derive_business_topic leaked category code '{cat}' into topic: {topic!r}"
+            )
+
+    @pytest.mark.parametrize("email_category", [
+        "bug_report", "feature_request", "support_request", "business_request",
+    ])
+    def test_derive_business_topic_safe_fallback_never_contains_category(self, email_category):
+        """
+        When feature_summary AND entity_query_terms are both empty, safe fallback
+        must never contain raw category codes.
+        """
+        from agents.admin_subgraph import _derive_business_topic
+        state = _make_state(
+            email_category=email_category,
+            feature_summary="",
+            entity_query_terms=[],
+            handler_output="",
+        )
+        topic = _derive_business_topic(state)
+        assert email_category not in topic, (
+            f"Safe fallback leaked '{email_category}' for state with empty feature_summary: {topic!r}"
+        )
+        # The safe fallback should be a human-readable Vietnamese string
+        assert len(topic) > 0, "Safe fallback must be non-empty"

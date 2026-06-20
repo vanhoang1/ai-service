@@ -2491,7 +2491,7 @@ def technical_analyst(state: SystemState) -> dict:
     analyst_ctx = "\n\n".join(analyst_parts) or "(chưa có phân tích trước)"
 
     user_prompt = (
-        f"Phân tích technical impact (email_category={cat}):\n\n"
+        f"Phân tích technical impact (loại: {_EMAIL_CAT_LABELS.get(cat, 'email')}):\n\n"
         f"**Email gốc:**\n{raw_email[:800]}\n\n"
         f"**Kết quả từ các analyst trước:**\n{analyst_ctx}\n\n"
         f"**Source Code KB:**\n{code_ctx[:1500]}\n\n"
@@ -2660,7 +2660,7 @@ def evidence_collector(state: SystemState) -> dict:
         "Chỉ trả về JSON hợp lệ."
     )
     user = (
-        f"Tổng hợp bằng chứng (email_category={cat}):\n\n"
+        f"Tổng hợp bằng chứng (loại: {_EMAIL_CAT_LABELS.get(cat, 'email')}):\n\n"
         f"{analyst_data}\n\n"
         f"Email gốc (tham chiếu):\n{raw_email[:400]}\n\n"
         "Trả về JSON:\n"
@@ -2849,7 +2849,7 @@ def root_cause_analyzer(state: SystemState) -> dict:
 
     user_prompt = (
         f"{revision_section}"
-        f"Xác định root cause cho email (category={cat}):\n\n"
+        f"Xác định root cause cho email ({_EMAIL_CAT_LABELS.get(cat, 'email')}):\n\n"
         f"**Email gốc:**\n{raw_email[:800]}\n\n"
         f"**Phân tích Business/Feature:**\n{biz_context}\n\n"
         f"**Technical Analysis:**\n{tech_text}\n\n"
@@ -3295,6 +3295,72 @@ def _hr_classify_failure(
     return categories if categories else ["missing_evidence"]
 
 
+# ── Business-topic derivation helpers ─────────────────────────────────────────
+# RULE: email_category (bug_report, feature_request…) is a CLASSIFIER OUTPUT —
+# it is NEVER a feature name, module name, or business topic label.
+# All question templates must derive their topic from business content, not the
+# classifier label.
+
+_EMAIL_CAT_LABELS: dict[str, str] = {
+    "bug_report":       "báo cáo lỗi",
+    "feature_request":  "yêu cầu tính năng",
+    "support_request":  "yêu cầu hỗ trợ",
+    "business_request": "yêu cầu nghiệp vụ",
+    "other":            "câu hỏi chung",
+}
+
+_LEAKED_CAT_PATTERN = None  # lazy-compiled
+
+
+def _scrub_email_cat_labels(text: str) -> str:
+    """Remove any leaked email_category strings from user-facing question text.
+
+    Catches both explicit `f"tính năng loại {cat}"` leaks (code bug) and LLM
+    hallucinations that echo back the raw category code from the prompt.
+    """
+    import re as _re
+    global _LEAKED_CAT_PATTERN
+    if _LEAKED_CAT_PATTERN is None:
+        cats = "|".join(re.escape(c) for c in _EMAIL_CAT_LABELS)
+        # Match patterns like: "tính năng loại bug_report", "'bug_report'", "'feature_request'"
+        _LEAKED_CAT_PATTERN = _re.compile(
+            r"tính năng loại (" + cats + r")\b"
+            r"|loại (" + cats + r")(?=\s|'|\"|$)"
+            r"|xử lý '(" + cats + r")'"
+            r"|(?<![a-zA-Z_])(" + cats + r")(?= là| được| không| hệ| loại|'|\"|$)",
+            flags=_re.IGNORECASE,
+        )
+    if _LEAKED_CAT_PATTERN.search(text):
+        text = _LEAKED_CAT_PATTERN.sub("nghiệp vụ đang điều tra", text)
+    return text
+
+
+def _derive_business_topic(state, max_len: int = 80) -> str:
+    """Single source of truth for business-topic derivation in question templates.
+
+    Priority chain — email_category is NEVER used:
+    1. feature_summary  — set by Feature_Analyst for feature_request
+    2. entity_query_terms[:3] — business entities from Issue_Entity_Extractor
+    3. handler_output first line — Business_Analyst output (bug/support paths)
+    4. Safe fallback: "nghiệp vụ đang điều tra"
+    """
+    feat = (state.get("feature_summary") or "")[:max_len].strip()
+    if feat:
+        return feat
+
+    ent = state.get("entity_query_terms") or []
+    if ent:
+        return ", ".join(e for e in ent[:3] if e)
+
+    ho = (state.get("handler_output") or "").strip()
+    if ho:
+        first_line = ho.split("\n")[0].strip()
+        if len(first_line) > 20:
+            return first_line[:60].rstrip(" ,;.:") + "..."
+
+    return "nghiệp vụ đang điều tra"
+
+
 def _hr_build_questions(
     failure_categories: list,
     state,
@@ -3315,6 +3381,8 @@ def _hr_build_questions(
 
     def _add_q(question: str, category: str, priority: str,
                reason: str, expected_answer: str, impact_if_answered: str) -> None:
+        # Defense-in-depth: scrub any leaked email_category strings before storing
+        question = _scrub_email_cat_labels(question)
         key = question.lower()[:60]
         if key in seen_topics or not question.strip():
             return
@@ -3331,9 +3399,11 @@ def _hr_build_questions(
             "why_needed":         reason,  # backward-compat alias
         })
 
-    cat         = state.get("email_category", "other")
-    feature_sum = (state.get("feature_summary") or "")[:80]
     affected    = state.get("affected_modules") or []
+
+    # Derive business topic ONCE — used by all question templates below.
+    # _derive_business_topic NEVER falls back to email_category.
+    _topic = _derive_business_topic(state)
 
     # Rule #1 / #7: missing_module_info question is suppressed when KB has module data
     # OR when auto_continue is True (ev_coverage >= 60% + source code + arch in KB)
@@ -3342,10 +3412,7 @@ def _hr_build_questions(
         if kb_mods:
             # Rule #1 GOOD pattern: state what AI already knows, ask only for corrections
             mod_list = ", ".join(f"`{m}`" for m in kb_mods[:5])
-            entity_terms = state.get("entity_query_terms") or []
-            topic    = feature_sum if feature_sum else (
-                entity_terms[0] if entity_terms else "vấn đề đang điều tra"
-            )
+            topic    = _topic
             _add_q(
                 question=(
                     f"KB analysis xác định các module liên quan đến '{topic}': {mod_list}. "
@@ -3367,10 +3434,7 @@ def _hr_build_questions(
             )
         else:
             # KB has nothing — allowed to ask, per Rule #2
-            entity_terms = state.get("entity_query_terms") or []
-            topic = feature_sum if feature_sum else (
-                entity_terms[0] if entity_terms else "vấn đề đang điều tra"
-            )
+            topic = _topic   # already derived via _derive_business_topic above
             _add_q(
                 question=(
                     f"Danh sách module / service trong Gift-Shop chịu trách nhiệm xử lý '{topic}'? "
@@ -3485,7 +3549,7 @@ def _hr_build_questions(
 
     # Rule #7: suppress architecture question if KB has arch data or auto_continue
     if "architecture_unknown" in failure_categories and not auto_continue:
-        feature_area  = feature_sum or f"tính năng loại {cat}"
+        feature_area  = _topic   # _derive_business_topic — NEVER email_category
         tc_conf       = _ir_parse_confidence(tech_analysis.get("confidence", 0))
         kb_arch_summ  = kb_resolved.get("kb_arch_summary", "")
         if kb_arch_summ:
