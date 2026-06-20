@@ -64,15 +64,35 @@ class InvestigationState(TypedDict, total=False):
     affected_modules:       list[str]
     impact_analysis:        dict[str, Any]   # {user_impact, business_impact, technical_impact}
 
-    # ── Global Review Loop ────────────────────────────────────────────────────
-    review_score:                  int    # 0 – 100
-    review_approved:               bool
-    review_missing_sections:       list[str]
-    review_issues:                 list[str]
-    review_hallucination_detected: bool
-    review_confidence:             float  # reviewer confidence in the analysis
-    revision_feedback:             str    # detailed instructions for Revision_Analyst
-    retry_count:                   int    # 0-based; incremented by Revision_Analyst
+    # ── Coordinator-Centric Architecture ────────────────────────────────────
+    coordinator_context:        dict[str, Any]        # unified KB context (read-only for agents)
+    coordinator_iteration:      int                   # coordinator validate loop counter (max 2)
+    coordinator_validation_log: list[dict[str, Any]]  # per-iteration validation entries
+    coordinator_feedback:       str                   # guidance passed back to re-running agents
+
+    # ── Knowledge Boundary ────────────────────────────────────────────────────
+    known_objects:   list[str]   # entities verified in KB (case-insensitive match)
+    unknown_objects: list[str]   # entities NOT found in any KB collection
+    scope_status:    str         # "IN_SCOPE" | "PARTIAL" | "OUT_OF_SCOPE"
+    boundary_reason: str
+
+    # ── Agent Scheduling ──────────────────────────────────────────────────────
+    agent_schedule:  dict[str, bool]   # {"business": True, "support": True, "technical": True}
+
+    # ── Two-Phase Root Cause ──────────────────────────────────────────────────
+    candidate_root_causes: list[dict[str, Any]]   # from Root_Cause_Analyzer (unverified)
+    verified_root_causes:  list[dict[str, Any]]   # coordinator-approved subset only
+
+    # ── Coordinator Decision ──────────────────────────────────────────────────
+    validation_decision: str   # "NEEDS_HUMAN" | "RERUN_AGENT" | "APPROVED"
+    rerun_target:        str   # which agent to re-run (e.g., "technical_analyst")
+
+    # ── Human Questions (coordinator-only) ───────────────────────────────────
+    human_questions: list[str]   # generated ONLY by investigation_coordinator_validate
+
+    # ── Global Review (scoring only) ─────────────────────────────────────────
+    review_score:   int    # 0 – 100
+    review_notes:   str    # brief quality commentary
 
     # ── Escalation ────────────────────────────────────────────────────────────
     escalation_reason:    str
