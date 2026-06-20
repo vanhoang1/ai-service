@@ -86,12 +86,19 @@ async def lifespan(app: FastAPI):
     # Run: python kb_builder.py   to build/rebuild the knowledge base.
     logger.info("KB builder is standalone — run 'python kb_builder.py' to build KB")
 
-    # KB startup self-check — runs in background thread, results appear in logs
+    # KB startup self-check via KBRegistry.validate_startup() + kb_consistency
     try:
+        from kb_registry import get_registry
         from kb_consistency import log_startup_check
         import threading as _threading
+
+        def _startup_check() -> None:
+            for w in get_registry().validate_startup():
+                logger.warning("KB Startup: %s", w)
+            log_startup_check()
+
         _threading.Thread(
-            target=log_startup_check, daemon=True, name="KBStartupCheck"
+            target=_startup_check, daemon=True, name="KBStartupCheck"
         ).start()
         logger.info("KB startup self-check launched (results in logs within ~5s)")
     except Exception as _exc:

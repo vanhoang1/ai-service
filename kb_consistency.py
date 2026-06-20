@@ -41,19 +41,18 @@ class CheckResult:
 
 def resolve_kb_paths() -> dict[str, Path]:
     """
-    All KB paths come from environment variables.
-    Callers import this function instead of reading os.getenv directly.
+    All KB paths come from kb_config, which reads environment variables at
+    call time. This guarantees consistency with vector_store.py and kb_registry.py
+    — all three always resolve paths from the same source.
     """
-    root = Path(__file__).parent
+    from kb_config import (
+        get_kb_path, get_uploads_dir, get_meta_db_path, get_document_root,
+    )
     return {
-        "chroma_base":   Path(os.getenv("KB_CHROMA_PATH",
-                              str(root / "chroma_db"))).resolve(),
-        "uploads_dir":   Path(os.getenv("KB_UPLOADS_DIR",
-                              str(root / "knowledge" / "uploads"))).resolve(),
-        "meta_db":       Path(os.getenv("KB_META_DB_PATH",
-                              str(root / "kb_meta.db"))).resolve(),
-        "document_root": Path(os.getenv("DOCUMENT_ROOT",
-                              str(root / "knowledge"))).resolve(),
+        "chroma_base":   get_kb_path(),
+        "uploads_dir":   get_uploads_dir(),
+        "meta_db":       get_meta_db_path(),
+        "document_root": get_document_root(),
     }
 
 

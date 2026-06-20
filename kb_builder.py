@@ -38,6 +38,14 @@ from dotenv import load_dotenv
 _SCRIPT_DIR = Path(__file__).parent
 load_dotenv(_SCRIPT_DIR / ".env")
 
+# kb_config is imported early so that its load_dotenv() and all path functions
+# are available before the module-level constants below are evaluated.
+from kb_config import (
+    get_kb_path        as _cfg_kb_path,
+    get_kb_build_path  as _cfg_build_path,
+    get_ai_service_url as _cfg_service_url,
+)
+
 # Windows UTF-8 fix
 if hasattr(sys.stdout, "reconfigure"):
     try:
@@ -65,8 +73,9 @@ SOURCE_CODE_ROOT = Path(os.getenv(
     "SOURCE_CODE_ROOT",
     os.getenv("WORK_DIR", str(_SCRIPT_DIR / "work"))
 )).resolve()
-CHROMA_DB_PATH   = Path(os.getenv("CHROMA_DB_PATH",   str(_SCRIPT_DIR / "chroma_db"))).resolve()
-CHROMA_BUILD_DIR = CHROMA_DB_PATH.parent / "chroma_db_build"   # tmp build area
+# Unified env var: KB_CHROMA_PATH (was: CHROMA_DB_PATH — now consistent with app)
+CHROMA_DB_PATH   = _cfg_kb_path()    # reads KB_CHROMA_PATH, same as vector_store.py
+CHROMA_BUILD_DIR = _cfg_build_path() # <kb_path>_build — isolated from live
 
 OLLAMA_BASE_URL  = (
     os.getenv("OLLAMA_API_BASE")
@@ -771,130 +780,88 @@ class KBBuilder:
 
     def _stage_commit(self, result: dict) -> None:
         """
-        Atomic swap: chroma_db_build/{col}/ → chroma_db/{col}/
+        Publish the completed build to the live path via KBRegistry.
 
-        For technical_collection: full replace (all data is kb_generator).
-        For business_collection:  replace kb_generator chunks, preserve data_pipeline chunks.
+        Strategy (fixes the Windows SQLite file-lock bug):
+          Path A — server is running: call POST /api/v1/kb/commit-build
+            The server endpoint closes its own Chroma clients first (releasing
+            SQLite WAL handles), then renames directories, then re-opens clients.
+            This is the only safe way to rename directories while app.py is live.
 
-        On Windows, shutil.move within the same drive uses os.rename (instantaneous).
+          Path B — server not reachable: call KBRegistry.publish() directly
+            No competing file handles exist in this (standalone) process, so
+            directory renames succeed without any locking issues.
+
+        In both paths, pipeline doc merging, validation, rollback on failure,
+        and archive rotation are handled by KBRegistry.publish().
         """
-        logger.info("[STAGE 5/5] Commit — swap tmp → live")
+        import json
+        import urllib.request
+        import urllib.error
+
+        logger.info("[STAGE 5/5] Commit — publishing build to live via KBRegistry")
         self._progress.update("running", "commit", 0, 2, force=True)
-        CHROMA_DB_PATH.mkdir(parents=True, exist_ok=True)
 
-        for i, col_name in enumerate(["technical_collection", "business_collection"]):
-            tmp_col  = CHROMA_BUILD_DIR / col_name
-            live_col = CHROMA_DB_PATH   / col_name
-            bak_col  = CHROMA_DB_PATH   / f"{col_name}_bak"
+        build_path = CHROMA_BUILD_DIR
+        commit_url = _cfg_service_url() + "/api/v1/kb/commit-build"
 
-            if not tmp_col.exists():
-                logger.warning("[COMMIT] tmp/%s missing — skipping", col_name)
-                continue
-
-            # Crash recovery: if bak exists but live doesn't, restore first
-            if bak_col.exists() and not live_col.exists():
-                logger.warning("[COMMIT] Orphan backup found — restoring %s", col_name)
-                try:
-                    shutil.move(str(bak_col), str(live_col))
-                except Exception as exc:
-                    logger.error("[COMMIT] Restore failed: %s", exc)
-
-            try:
-                # Step 1: backup live → _bak (fast rename, same drive)
-                if live_col.exists():
-                    if bak_col.exists():
-                        shutil.rmtree(str(bak_col))
-                    shutil.move(str(live_col), str(bak_col))
-                    logger.info("[COMMIT] %s → %s_bak", col_name, col_name)
-
-                # Step 2: promote tmp → live
-                shutil.move(str(tmp_col), str(live_col))
-                logger.info("[COMMIT] %s_tmp → %s (live)", col_name, col_name)
-
-                # Step 3: merge back data_pipeline docs (business only)
-                if col_name == "business_collection" and bak_col.exists():
-                    self._merge_pipeline_docs(bak_col, live_col)
-
-                # Step 4: delete backup
-                _rmtree_safe(bak_col)
-                logger.info("[COMMIT] Removed %s_bak", col_name)
-
-            except Exception as exc:
-                logger.error("[COMMIT] Swap failed for %s: %s", col_name, exc)
-                result["errors"].append(f"commit swap {col_name}: {exc}")
-                # Attempt rollback
-                if bak_col.exists() and not live_col.exists():
-                    try:
-                        shutil.move(str(bak_col), str(live_col))
-                        logger.info("[COMMIT] Rollback: restored %s from backup", col_name)
-                    except Exception as rb_exc:
-                        logger.error("[COMMIT] Rollback failed: %s", rb_exc)
-
-            self._progress.update("running", "commit", i + 1, 2, force=True)
-
-        # Clean up the tmp build root
-        _rmtree_safe(CHROMA_BUILD_DIR)
-        logger.info("[STAGE 5/5] Commit complete")
-
-    def _merge_pipeline_docs(self, bak_col: Path, live_col: Path) -> None:
-        """
-        Copy non-kb_generator chunks from backup back into live business_collection.
-        These are data_pipeline documents that must be preserved across KB rebuilds.
-        """
+        # ── Path A: in-server publish (server running → must close its clients) ─
+        server_reached = False
         try:
-            import chromadb as _cdb
+            payload = json.dumps({"build_path": str(build_path)}).encode()
+            req = urllib.request.Request(
+                commit_url,
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                data = json.loads(resp.read())
+            server_reached = True
 
-            bak_client = _cdb.PersistentClient(path=str(bak_col))
-            bak_colls  = bak_client.list_collections()
-            if not bak_colls:
-                return
-            bak_coll = bak_client.get_collection(bak_colls[0].name)
-
-            # Fetch all docs (include embeddings for fast re-insert without re-embedding)
-            all_data  = bak_coll.get(include=["documents", "metadatas", "embeddings"])
-            ids       = all_data.get("ids", []) or []
-            docs      = all_data.get("documents", []) or []
-            metas     = all_data.get("metadatas", []) or []
-            embs      = all_data.get("embeddings") or []
-
-            # Keep only pipeline docs (source_type != "generated_document")
-            pipeline = [
-                (i, d, m, e if embs else None)
-                for i, d, m, e in zip(
-                    ids, docs, metas,
-                    embs if embs else [None] * len(ids)
+            if data.get("success"):
+                logger.info(
+                    "[STAGE 5/5] Server-side publish successful — %d vectors active",
+                    data.get("total_vectors", 0),
                 )
-                if not (m or {}).get("source_type") == "generated_document"
-            ]
-            if not pipeline:
-                logger.info("[COMMIT] No pipeline docs in backup — nothing to merge")
+                self._progress.update("running", "commit", 2, 2, force=True)
+                logger.info("[STAGE 5/5] Commit complete")
+                return
+            else:
+                err = data.get("error", "unknown")
+                logger.error("[STAGE 5/5] Server-side publish failed: %s", err)
+                result["errors"].append(f"commit (server): {err}")
                 return
 
-            logger.info("[COMMIT] Merging %d pipeline docs back into business_collection", len(pipeline))
+        except urllib.error.URLError:
+            logger.info(
+                "[STAGE 5/5] Server not reachable at %s — publishing directly "
+                "(standalone mode, no competing file handles)",
+                commit_url,
+            )
 
-            live_client = _cdb.PersistentClient(path=str(live_col))
-            live_colls  = live_client.list_collections()
-            if not live_colls:
-                return
-            live_coll = live_client.get_collection(live_colls[0].name)
+        if server_reached:
+            # Server was reachable but returned a failure response — don't retry
+            return
 
-            BATCH = 500
-            for start in range(0, len(pipeline), BATCH):
-                batch  = pipeline[start : start + BATCH]
-                b_ids  = [x[0] for x in batch]
-                b_docs = [x[1] for x in batch]
-                b_meta = [x[2] for x in batch]
-                b_embs = [x[3] for x in batch]
-                if b_embs and b_embs[0] is not None:
-                    live_coll.add(ids=b_ids, documents=b_docs,
-                                  metadatas=b_meta, embeddings=b_embs)
-                else:
-                    live_coll.add(ids=b_ids, documents=b_docs, metadatas=b_meta)
-
-            logger.info("[COMMIT] Merged %d pipeline docs", len(pipeline))
-
+        # ── Path B: direct publish (standalone — no server, no competing handles) ─
+        try:
+            from kb_registry import get_registry
+            pub = get_registry().publish(build_path)
+            if pub.get("success"):
+                logger.info(
+                    "[STAGE 5/5] Direct publish successful — %d vectors active",
+                    pub.get("total_vectors", 0),
+                )
+                self._progress.update("running", "commit", 2, 2, force=True)
+                logger.info("[STAGE 5/5] Commit complete")
+            else:
+                err = pub.get("error", "unknown")
+                logger.error("[STAGE 5/5] Direct publish failed: %s", err)
+                result["errors"].append(f"commit (direct): {err}")
         except Exception as exc:
-            logger.warning("[COMMIT] Merge pipeline docs (non-fatal): %s", exc)
+            logger.error("[STAGE 5/5] Direct publish exception: %s", exc, exc_info=True)
+            result["errors"].append(f"commit exception: {exc}")
 
     # ── Process one source file → (doc_path, chunks, intro) ──────────────────
 

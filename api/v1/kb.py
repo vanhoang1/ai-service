@@ -292,10 +292,11 @@ def _chroma_stats() -> dict:
 
 def _chroma_size_bytes() -> int:
     """Estimate ChromaDB disk size."""
-    from vector_store import CHROMA_BASE_PATH
+    from kb_config import get_kb_path
     total = 0
-    if CHROMA_BASE_PATH.exists():
-        for f in CHROMA_BASE_PATH.rglob("*"):
+    chroma_base = get_kb_path()
+    if chroma_base.exists():
+        for f in chroma_base.rglob("*"):
             try:
                 if f.is_file():
                     total += f.stat().st_size
@@ -884,6 +885,49 @@ async def kb_rebuild():
         raise HTTPException(status_code=500, detail=str(exc))
 
 
+# ── POST /kb/commit-build ─────────────────────────────────────────────────────
+
+class CommitBuildRequest(BaseModel):
+    build_path: str
+
+
+@router.post("/commit-build")
+async def kb_commit_build(req: CommitBuildRequest):
+    """
+    Atomically publish a completed KB build into the live path.
+
+    Called by kb_builder.py after Stage 4 (embedding) finishes.
+    Running the publish from inside the server process is the only safe way
+    on Windows: the server first closes its own Chroma clients (releasing
+    SQLite WAL file handles), renames the build directory to live, then
+    re-opens clients.  All pipeline doc merging, post-validation, and
+    rollback-on-failure are handled by KBRegistry.publish().
+
+    Body:
+        build_path — absolute path to the completed kb_builder build directory
+                     (typically <KB_CHROMA_PATH>_build)
+    """
+    from pathlib import Path as _Path
+    build_path = _Path(req.build_path.strip()).resolve()
+
+    if not build_path.exists():
+        raise HTTPException(
+            status_code=404,
+            detail=f"Build path not found: {build_path}",
+        )
+
+    from kb_registry import get_registry
+    result = get_registry().publish(build_path)
+
+    if not result.get("success"):
+        raise HTTPException(
+            status_code=500,
+            detail=result.get("error", "publish failed"),
+        )
+
+    return result
+
+
 # ── GET /kb/rebuild-status ────────────────────────────────────────────────────
 @router.get("/rebuild-status")
 async def kb_rebuild_status():
@@ -914,10 +958,10 @@ async def kb_debug():
       kb_generator_running — whether a rebuild is in progress
       indexing_lock_held  — whether upload indexing lock is currently held
     """
-    from vector_store import CHROMA_BASE_PATH
+    from kb_config import get_kb_path
 
     # — ChromaDB paths and counts ──────────────────────────────────────────────
-    chroma_path = CHROMA_BASE_PATH
+    chroma_path = get_kb_path()
     collections: dict = {}
     total_vectors = 0
     try:
@@ -1073,8 +1117,8 @@ async def kb_migrate_storage(req: StorageMigrateRequest):
     if meta.is_indexing():
         raise HTTPException(status_code=409, detail="KB indexing is running — finish it first")
 
-    from vector_store import CHROMA_BASE_PATH
-    old_path = CHROMA_BASE_PATH
+    from kb_config import get_kb_path
+    old_path = get_kb_path()
     new_path = Path(req.new_chroma_path.strip()).resolve()
 
     if old_path == new_path:
@@ -1103,15 +1147,17 @@ async def kb_migrate_storage(req: StorageMigrateRequest):
 
     _write_env_var("KB_CHROMA_PATH", str(new_path))
 
-    # Reset the KB singleton so next call to get_kb_instance() uses new path
+    # Reload the registry with the new path so the running process uses it
+    # immediately — no restart required (KB_CHROMA_PATH now in os.environ too).
     try:
-        from kb_registry import reset_kb_instance
-        reset_kb_instance()
-        result["singleton_reset"] = True
-    except Exception:
-        result["singleton_reset"] = False
+        from kb_registry import get_registry
+        get_registry().reload(new_path=str(new_path))
+        result["registry_reloaded"] = True
+    except Exception as exc:
+        result["registry_reloaded"] = False
+        result["reload_error"] = str(exc)
 
-    result["note"] = "KB_CHROMA_PATH updated in .env — restart AI Service for permanent effect"
+    result["note"] = "KB_CHROMA_PATH updated in .env and registry reloaded — no restart needed"
     return result
 
 

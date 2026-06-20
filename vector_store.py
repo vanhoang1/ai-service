@@ -36,14 +36,17 @@ logging.basicConfig(
 )
 logger = logging.getLogger("vector_store")
 
+# kb_config must be imported before any path is resolved so that
+# load_dotenv() has already run by the time get_kb_path() is called.
+from kb_config import get_kb_path
+
 # =============================================================================
 # HẰNG SỐ CẤU HÌNH
 # =============================================================================
 
-# Đường dẫn lưu ChromaDB cục bộ — đọc từ KB_CHROMA_PATH env var nếu có
-CHROMA_BASE_PATH = Path(
-    os.getenv("KB_CHROMA_PATH", str(Path(__file__).parent / "chroma_db"))
-).resolve()
+# Backward-compat alias — evaluated once at import time after .env is loaded.
+# New code should call kb_config.get_kb_path() directly for runtime resolution.
+CHROMA_BASE_PATH = get_kb_path()
 
 # Tên 3 collection chính
 BUSINESS_COLLECTION  = "business_collection"
@@ -190,8 +193,9 @@ class LocalKnowledgeBase:
             embedding_model:  Tên model embedding Ollama (vd: "bge-m3").
             ollama_base_url:  URL của Ollama server cục bộ.
         """
-        # Thiết lập đường dẫn lưu trữ
-        self._base_path          = Path(chroma_base_path) if chroma_base_path else CHROMA_BASE_PATH
+        # Thiết lập đường dẫn lưu trữ — always call get_kb_path() at init time
+        # so that a runtime change to KB_CHROMA_PATH is reflected for new instances.
+        self._base_path          = Path(chroma_base_path) if chroma_base_path else get_kb_path()
         self._business_db_path   = self._base_path / BUSINESS_COLLECTION
         self._code_db_path       = self._base_path / CODE_COLLECTION
         self._technical_db_path  = self._base_path / TECHNICAL_COLLECTION
@@ -219,6 +223,21 @@ class LocalKnowledgeBase:
         self._parent_db_path = self._base_path / "parent_docs.db"
         self._parent_lock    = threading.Lock()
         self._init_parent_db()
+
+    # ── Close / teardown ──────────────────────────────────────────────────────
+
+    def close(self) -> None:
+        """
+        Null out all lazy-cached Chroma stores.
+
+        Called by KBRegistry._teardown() before clearing chromadb's
+        SharedSystemClient cache. After this call, no Python references to the
+        Chroma store objects remain on this instance; chromadb can then fully
+        release its SQLite file handles when the cache is cleared.
+        """
+        self._business_store  = None
+        self._technical_store = None
+        self._code_store      = None
 
     # ── Parent DB (SQLite) ────────────────────────────────────────────────────
 
