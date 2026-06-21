@@ -45,6 +45,11 @@ from langgraph.graph import END, START, StateGraph
 
 from agents.investigation_state import InvestigationState
 from agents.agent_contracts import validate_agent_contract, strip_to_contract
+from agents.knowledge_retrieval import (
+    build_retrieval_plan,
+    execute_retrieval_plan,
+    kb_blocks_question,
+)
 from llm_router import LLMRouter
 
 logger = logging.getLogger("investigation_graph")
@@ -883,7 +888,18 @@ Yêu cầu:
     qs   = data.get("questions", [])
     if not isinstance(qs, list):
         qs = []
-    return [str(q).strip() for q in qs if str(q).strip()][:5]
+
+    # Phase-4: suppress questions about things already documented in the KnowledgePackage
+    result: list[str] = []
+    for q in qs:
+        q_str = str(q).strip()
+        if not q_str:
+            continue
+        if kb_blocks_question(q_str, ctx):
+            logger.info("[Coordinator:Questions] suppressed (KB-covered): %s", q_str[:80])
+            continue
+        result.append(q_str)
+    return result[:5]
 
 
 # =============================================================================
@@ -943,10 +959,12 @@ def _coordinator_planning(state: InvestigationState) -> dict:
     entities = _extract_entities(llm_intake, raw, category)
     logs.append(f"[Coordinator:Planning] entities ({len(entities)}): {entities[:6]}")
 
-    # 3. Build KB context (all 3 collections)
-    ctx = _build_coordinator_context(raw, category, entities)
+    # 3. Build KB context — single RetrievalPlan, one structured pass, cached result
+    inv_id_tmp = f"INV-{uuid.uuid4().hex[:8].upper()}"   # temporary; final id set below
+    ret_plan = build_retrieval_plan(category, entities)
+    ctx, ret_traces = execute_retrieval_plan(ret_plan, raw, entities, inv_id_tmp)
 
-    # 4. Boundary check
+    # 4. Boundary check — coordinator owns entity matching; orchestrator owns KB access
     known   = _identify_known_objects(entities, ctx)
     unknown = [e for e in entities if e not in known]
 
@@ -967,7 +985,7 @@ def _coordinator_planning(state: InvestigationState) -> dict:
     ctx["scope_status"]    = scope
 
     # 5. Create plan and first dispatch
-    inv_id   = f"INV-{uuid.uuid4().hex[:8].upper()}"
+    inv_id = inv_id_tmp   # reuse the id used to cache the KnowledgePackage
     schedule = _schedule_agents(category, scope)
 
     if scope == "OUT_OF_SCOPE":
@@ -1006,7 +1024,11 @@ def _coordinator_planning(state: InvestigationState) -> dict:
         "scope_status":               scope,
         "boundary_reason":            boundary_reason,
         "agent_schedule":             schedule,
+        # coordinator_context = full KnowledgePackage (superset of old format, backward compat)
         "coordinator_context":        ctx,
+        "knowledge_package":          ctx,   # explicit Phase-4 field
+        "retrieval_plan":             ret_plan,
+        "retrieval_trace":            ret_traces,
         "coordinator_phase":          next_phase,
         "investigation_plan":         plan,
         "dispatch_history":           [{"phase": "planning", "category": category, "scope": scope, "first_action": next_action}],
@@ -1448,8 +1470,11 @@ def technical_analyst(state: InvestigationState) -> dict:
     affected_feature = state.get("affected_feature")
     known_components = state.get("known_components") or ctx.get("known_objects", [])
 
+    # Phase-4: use Module Resolver output from KnowledgePackage (more reliable than regex on known_components)
+    kb_known_modules = ctx.get("known_modules", [])   # from Module Resolver
+    kb_known_apis    = ctx.get("known_apis", [])       # from API path extractor
     known_files = [o for o in known_components if any(ext in o for ext in [".py", ".ts", ".js", ".go", ".java", ".sql"])]
-    known_apis  = [o for o in known_components if re.match(r"(?:GET|POST|PUT|DELETE|PATCH)\s+/", o)]
+    known_apis  = kb_known_apis or [o for o in known_components if re.match(r"(?:GET|POST|PUT|DELETE|PATCH)\s+/", o)]
 
     llm = LLMRouter.get("expert")
 
@@ -1472,6 +1497,10 @@ affected_feature: {affected_feature or 'chưa xác định — KHÔNG suy diễn
 workflow_category: {category}  ← NHÃN ĐỊNH TUYẾN, không dùng làm tên module/tính năng
 known_components: {', '.join(known_components[:10]) or 'chưa xác định'}
 
+=== KB Module Resolver (Phase-4 — chỉ dùng các tên này) ===
+known_modules: {', '.join(kb_known_modules[:20]) or 'chưa xác định'}
+known_apis:    {', '.join(known_apis[:10]) or 'chưa xác định'}
+
 === Email ===
 {body[:1200]}
 {fb_block}
@@ -1482,7 +1511,6 @@ known_components: {', '.join(known_components[:10]) or 'chưa xác định'}
 {tech_ctx[:800]}
 
 Files đã xác nhận trong KB: {', '.join(known_files[:8]) or 'chưa xác định'}
-APIs đã xác nhận trong KB:  {', '.join(known_apis[:5]) or 'chưa xác định'}
 
 Trả về JSON (CHỈ các field được liệt kê):
 {{

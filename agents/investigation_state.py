@@ -117,8 +117,16 @@ class InvestigationState(TypedDict, total=False):
     scope_status:            str        # "IN_SCOPE" | "PARTIAL" | "OUT_OF_SCOPE"
     boundary_reason:         str
 
+    # ── Knowledge Retrieval Orchestrator (Phase 4) ───────────────────────────
+    # knowledge_package is the authoritative KnowledgePackage returned by
+    # execute_retrieval_plan(). coordinator_context is set equal to it for
+    # backward compatibility — agents always read coordinator_context.
+    knowledge_package:  dict[str, Any]   # full KnowledgePackage from KnowledgeRetrievalOrchestrator
+    retrieval_plan:     dict[str, Any]   # RetrievalPlan used to build knowledge_package
+    retrieval_trace:    list[dict[str, Any]]  # one entry per KB query (audit log)
+
     # ── Coordinator KB Context (read-only for agents) ─────────────────────────
-    coordinator_context: dict[str, Any]   # {business_context, technical_context, source_code_context, ...}
+    coordinator_context: dict[str, Any]   # = knowledge_package (superset of old format)
 
     # ── Structured Evidence ───────────────────────────────────────────────────
     verified_facts:  list[VerifiedFact]   # facts from all analysts, merged by coordinator
