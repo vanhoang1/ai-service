@@ -2,22 +2,85 @@
 graphs.py — Compiled LangGraph Graphs được expose cho LangGraph Studio / Server.
 
 Biến được export (referenced in langgraph.json):
+
     orchestrator_graph : ★ MAIN — Multi-Agent Orchestrator
                          Input : {
-                           "request_type": "USER_CHAT" | "ADMIN_EMAIL",  (optional)
+                           "request_type": "USER_CHAT" | "ADMIN_EMAIL",
                            "raw_email": "nội dung yêu cầu / email",
                          }
-                         USER_CHAT  → user_subgraph (Request_Intake → RAG_* → Guardrails)
-                         ADMIN_EMAIL → admin_subgraph (linear pipeline: Email_Classifier →
-                                       Business_Analyst → Feature_Analyst → Technical_Analyst →
-                                       Evidence_Collector → Root_Cause_Analyzer → Global_Reviewer
-                                       → PASS/RETRY/ESCALATE)
+
+                         START
+                           │
+                           ▼
+                     Request_Classifier
+                           │
+                     ┌─────┴──────────────────────────┐
+                     ▼                                 ▼
+               USER_CHAT                         ADMIN_EMAIL
+                     │                                 │
+               user_subgraph                   admin_subgraph
+             Request_Intake                   Email_Classifier
+                   │                                   │
+            [category route]               Business_Analyst / Feature_Analyst
+             RAG_*_Expert                  Technical_Analyst / Evidence_Collector
+                   │                       Root_Cause_Analyzer → Global_Reviewer
+          Guardrails_Response                  PASS / RETRY / ESCALATE
+                   │                                   │
+                  END                                END
+
+    investigation_graph : Hub-and-Spoke Investigation Platform
+                          Input : {
+                            "raw_email": "nội dung email / yêu cầu điều tra",
+                          }
+
+                          START
+                            │
+                            ▼
+                Investigation_Coordinator  ← Planning phase
+                  [classify | extract entities | RetrievalPlan (KB single-pass)]
+                  [KnowledgePackage → build | boundary check | schedule agents]
+                            │
+                     ┌──────┼────────────────────┐
+                     ▼      ▼                    ▼
+              Business_  Support_          Technical_
+              Analyst    Analyst           Analyst
+                     │      │                    │
+                     └──────┴────────────────────┘
+                            │  (back-edge → Coordinator)
+                            ▼
+                Investigation_Coordinator  ← Dispatch phase
+                  [validate contract | merge output | evaluate quality]
+                  [→ Evidence_Collector | Root_Cause_Analyzer | retry | escalate]
+                            │
+                     ┌──────┴──────────────┐
+                     ▼                     ▼
+             Evidence_Collector    [retry agent if unknown
+                     │              claims > threshold]
+                     ▼
+             Root_Cause_Analyzer
+                     │
+                     ▼
+             Investigation_Coordinator  ← Validate phase
+                     │
+              ┌──────┴──────────────┐
+              ▼                     ▼
+        APPROVED                NEEDS_HUMAN
+              │                     │
+        Global_Reviewer       Human_Review
+              │                     │
+           Reporter                 │
+              └──────────┬──────────┘
+                         ▼
+                      Evaluator   ← Read-only; writes to evaluation.db
+                         │
+                        END
 
     ingestion_graph : Knowledge ingestion pipeline
                       Input : {"file_path": "/path/to/file.md",
                                "collection": "business|source_code",
                                "triggered_by": "manual"}
-                      Output: {status, chunks_created, vectors_deleted, duration_seconds, ...}
+
+                      START → prepare → [FAIL: END] → ingest → END
 
 Chạy trực tiếp với LangGraph CLI:
     pip install "langgraph-cli[inmem]"
@@ -52,7 +115,8 @@ logger = logging.getLogger("graphs")
 # Central Orchestrator + user_subgraph + admin_subgraph
 # =============================================================================
 
-from orchestrator import orchestrator_graph  # noqa: E402
+from orchestrator import orchestrator_graph                          # noqa: E402
+from agents.investigation_graph import investigation_graph           # noqa: E402
 
 
 # =============================================================================
