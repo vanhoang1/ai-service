@@ -200,6 +200,13 @@ class InvestigationState(TypedDict, total=False):
     escalation_reason:    str
     human_review_package: dict[str, Any]
 
+    # ── Evaluation Framework (Phase 5) ────────────────────────────────────────
+    # Set by the Evaluator node (post-investigation, read-only for all other nodes).
+    evaluation_id:    str       # e.g. "EVAL-1A2B3C4D"
+    evaluation_score: float     # overall quality score 0.0–1.0
+    evaluation_grade: str       # "A" | "B" | "C" | "D" | "F"
+    evaluation_alerts: list[dict[str, Any]]  # alerts fired during evaluation
+
     # ── Cross-Cutting ─────────────────────────────────────────────────────────
     investigation_logs: list[str]
     execution_times:    dict[str, float]

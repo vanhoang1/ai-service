@@ -50,6 +50,7 @@ from agents.knowledge_retrieval import (
     execute_retrieval_plan,
     kb_blocks_question,
 )
+from agents.evaluation_framework import evaluate_investigation
 from llm_router import LLMRouter
 
 logger = logging.getLogger("investigation_graph")
@@ -2169,6 +2170,61 @@ def human_review(state: InvestigationState) -> dict:
 
 
 # =============================================================================
+# NODE 11 — EVALUATOR  (post-investigation, read-only)
+# =============================================================================
+
+@traceable(name="Evaluator", tags=["evaluation"])
+def evaluator(state: InvestigationState) -> dict:
+    """
+    Post-investigation evaluation node.
+
+    ARCHITECTURE CONTRACT:
+      - Reads InvestigationState. Never modifies investigation fields.
+      - Persists EvaluationReport to evaluation_store.
+      - Returns ONLY evaluation_* fields (separate namespace).
+      - Runs after Reporter or Human_Review — always the final node.
+      - Non-blocking: exceptions are caught and logged; investigation is unaffected.
+    """
+    logs = _append_log(state, "[Evaluator] Computing investigation quality score")
+    try:
+        report = evaluate_investigation(dict(state))
+
+        # Persist to evaluation store (non-blocking — exception caught below)
+        try:
+            from evaluation_store import save_evaluation
+            save_evaluation(report)
+            logs.append(
+                f"[Evaluator] Saved evaluation {report['evaluation_id']} "
+                f"score={report['overall_score']:.3f} grade={report['quality_grade']}"
+            )
+        except Exception as store_exc:
+            logger.warning("[Evaluator] Could not save to evaluation_store: %s", store_exc)
+
+        alert_strs = [a.get("message", "") for a in report.get("alerts", [])]
+        if alert_strs:
+            for msg in alert_strs:
+                logs.append(f"[Evaluator:Alert] {msg}")
+
+        return {
+            "evaluation_id":     report["evaluation_id"],
+            "evaluation_score":  report["overall_score"],
+            "evaluation_grade":  report["quality_grade"],
+            "evaluation_alerts": report.get("alerts", []),
+            "investigation_logs": logs,
+        }
+    except Exception as exc:
+        logger.exception("[Evaluator] Evaluation failed (non-critical): %s", exc)
+        logs.append(f"[Evaluator] ERROR: {exc}")
+        return {
+            "evaluation_id":     "",
+            "evaluation_score":  0.0,
+            "evaluation_grade":  "F",
+            "evaluation_alerts": [],
+            "investigation_logs": logs,
+        }
+
+
+# =============================================================================
 # ROUTING
 # =============================================================================
 
@@ -2187,15 +2243,16 @@ def build_investigation_graph() -> StateGraph:
     """
     Build the Hub-and-Spoke Investigation Graph (uncompiled).
 
-    Nodes: 9
+    Nodes: 10
         Investigation_Coordinator (unified planning + dispatch)
         Business_Analyst | Support_Analyst | Technical_Analyst
         Evidence_Collector | Root_Cause_Analyzer
         Global_Reviewer
-        Reporter (terminal → END)
-        Human_Review (terminal → END)
+        Reporter → Evaluator (read-only, post-investigation) → END
+        Human_Review → Evaluator → END
 
     All non-terminal agents return to Investigation_Coordinator via back-edge.
+    Evaluator is the sole terminal node — always runs, never modifies investigation state.
     """
     g = StateGraph(InvestigationState)
 
@@ -2209,6 +2266,7 @@ def build_investigation_graph() -> StateGraph:
     g.add_node("Global_Reviewer",           global_reviewer)
     g.add_node("Reporter",                  reporter)
     g.add_node("Human_Review",              human_review)
+    g.add_node("Evaluator",                 evaluator)   # post-investigation, read-only
 
     # ── Entry ─────────────────────────────────────────────────────────────────
     g.add_edge(START, "Investigation_Coordinator")
@@ -2236,9 +2294,13 @@ def build_investigation_graph() -> StateGraph:
     ]:
         g.add_edge(_agent_node, "Investigation_Coordinator")
 
-    # ── Terminal nodes ─────────────────────────────────────────────────────────
-    g.add_edge("Reporter",     END)
-    g.add_edge("Human_Review", END)
+    # ── Terminal flow: Reporter / Human_Review → Evaluator → END ──────────────
+    # Evaluator is read-only: returns only evaluation_* fields (never modifies
+    # investigation fields).  Both paths converge here so every investigation
+    # gets an evaluation regardless of outcome.
+    g.add_edge("Reporter",     "Evaluator")
+    g.add_edge("Human_Review", "Evaluator")
+    g.add_edge("Evaluator",    END)
 
     return g
 
@@ -2247,7 +2309,7 @@ def build_investigation_graph() -> StateGraph:
 try:
     investigation_graph = build_investigation_graph().compile()
     logger.info(
-        "investigation_graph compiled — 9 nodes, hub-and-spoke, "
+        "investigation_graph compiled — 10 nodes (+ Evaluator), hub-and-spoke, "
         "max_iterations=%d", MAX_COORDINATOR_ITERATIONS
     )
 except Exception as _exc:
