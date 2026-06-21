@@ -97,9 +97,12 @@ class InvestigationState(TypedDict, total=False):
     # ── Structured Business Facts ─────────────────────────────────────────────
     # Set by coordinator AFTER merging Business Analyst structured output.
     # These values are EXTRACTED from email content, NEVER inferred from email_category.
-    business_domain:  str            # e.g. "Order Management", "Inventory", "Payment"
-    business_process: list[str]      # e.g. ["Order Tracking", "Barcode Scanning"]
-    affected_feature: Optional[str]  # real feature from email body, or None if unknown
+    business_domain:    str            # e.g. "Order Management", "Inventory", "Payment"
+    business_process:   list[str]      # e.g. ["Order Tracking", "Barcode Scanning"]
+    affected_feature:   Optional[str]  # real feature from email body, or None if unknown
+    business_findings:  list[dict]     # [{area, finding, severity, impact}]
+    business_risks:     list[dict]     # [{risk, impact, probability}]
+    business_confidence: float
 
     # ── Knowledge Boundary ────────────────────────────────────────────────────
     known_components:        list[str]  # entities confirmed present in KB
@@ -107,6 +110,10 @@ class InvestigationState(TypedDict, total=False):
     architecture_components: list[str]  # architecture-layer components from technical KB
     affected_modules:        list[str]  # confirmed modules (coordinator-verified)
     candidate_modules:       list[str]  # from Technical Analyst (unverified)
+    candidate_files:         list[str]  # source files suggested by Technical Analyst
+    candidate_functions:     list[str]  # functions/methods suggested by Technical Analyst
+    technical_risks:         list[dict] # [{risk, severity, description}] from Technical Analyst
+    technical_confidence:    float
     scope_status:            str        # "IN_SCOPE" | "PARTIAL" | "OUT_OF_SCOPE"
     boundary_reason:         str
 
@@ -115,12 +122,16 @@ class InvestigationState(TypedDict, total=False):
 
     # ── Structured Evidence ───────────────────────────────────────────────────
     verified_facts:  list[VerifiedFact]   # facts from all analysts, merged by coordinator
-    evidence:        list[Evidence]       # collected by Evidence_Collector
+    weak_evidence:   list[dict]           # low-confidence evidence from Evidence_Collector
+    evidence:        list[Evidence]       # collected by Evidence_Collector (verified + weak)
+    evidence_score:  float                # overall evidence quality 0.0-1.0
     missing_evidence: list[dict[str, str]]  # [{description, source}]
 
     # ── Root Cause Analysis ───────────────────────────────────────────────────
-    candidate_root_causes: list[RootCause]  # from Root_Cause_Analyzer (unverified)
-    verified_root_causes:  list[RootCause]  # coordinator-verified subset
+    candidate_root_causes:  list[RootCause]  # from Root_Cause_Analyzer (unverified)
+    verified_root_causes:   list[RootCause]  # coordinator-verified subset
+    supported_evidence:     list[str]        # evidence IDs backing verified root causes
+    unsupported_hypothesis: list[str]        # root cause text that couldn't be substantiated
 
     # ── Human Interaction ─────────────────────────────────────────────────────
     questions_to_human: list[Question]   # structured, merged by coordinator from all agents
@@ -133,11 +144,14 @@ class InvestigationState(TypedDict, total=False):
     confidence: ConfidenceResult
 
     # ── Review Results ────────────────────────────────────────────────────────
-    review_score:          int
-    review_notes:          str
-    review_hallucinations: list[str]   # specific hallucinations detected by Global_Reviewer
-    review_missing:        list[str]   # sections/info missing from report
-    review_conflicts:      list[str]   # internal contradictions
+    review_score:           int
+    review_notes:           str
+    review_hallucinations:  list[str]  # specific hallucinations detected by Global_Reviewer
+    review_missing:         list[str]  # sections/info missing from report (backward compat)
+    review_missing_info:    list[str]  # renamed: missing_information from GlobalReviewer contract
+    review_conflicts:       list[str]  # internal contradictions
+    review_quality_issues:  list[str]  # writing/structural quality issues
+    review_retry_target:    str        # agent coordinator should retry (from Global_Reviewer)
 
     # ── Hub-and-Spoke Coordinator ─────────────────────────────────────────────
     coordinator_context:        dict[str, Any]
