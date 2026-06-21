@@ -64,11 +64,19 @@ class InvestigationState(TypedDict, total=False):
     affected_modules:       list[str]
     impact_analysis:        dict[str, Any]   # {user_impact, business_impact, technical_impact}
 
-    # ── Coordinator-Centric Architecture ────────────────────────────────────
-    coordinator_context:        dict[str, Any]        # unified KB context (read-only for agents)
-    coordinator_iteration:      int                   # coordinator validate loop counter (max 2)
-    coordinator_validation_log: list[dict[str, Any]]  # per-iteration validation entries
-    coordinator_feedback:       str                   # guidance passed back to re-running agents
+    # ── Coordinator-Centric Architecture (Hub-and-Spoke) ─────────────────────
+    coordinator_context:        dict[str, Any]        # unified KB context, read-only for agents
+    coordinator_iteration:      int                   # total coordinator dispatch calls
+    coordinator_validation_log: list[dict[str, Any]]  # per-dispatch evaluation entries
+    coordinator_feedback:       str                   # guidance passed to a retried agent
+
+    # ── Coordinator Phase & Dispatch Plan ─────────────────────────────────────
+    coordinator_phase:  str            # "planning" | "dispatching" | "done"
+    investigation_plan: dict[str, Any] # {pending, completed, skipped, retrying, current, stage}
+    dispatch_history:   list[dict[str, Any]]   # ordered dispatch log with rationale
+    next_action:        str            # LangGraph routing signal (set exclusively by coordinator)
+    synthesis:          dict[str, Any] # coordinator's running assessment
+    # synthesis keys: quality_by_agent, unknown_claims, overall_confidence
 
     # ── Knowledge Boundary ────────────────────────────────────────────────────
     known_objects:   list[str]   # entities verified in KB (case-insensitive match)
@@ -76,19 +84,19 @@ class InvestigationState(TypedDict, total=False):
     scope_status:    str         # "IN_SCOPE" | "PARTIAL" | "OUT_OF_SCOPE"
     boundary_reason: str
 
-    # ── Agent Scheduling ──────────────────────────────────────────────────────
+    # ── Agent Scheduling (planning artifact, coordinator controls actual dispatch)
     agent_schedule:  dict[str, bool]   # {"business": True, "support": True, "technical": True}
 
     # ── Two-Phase Root Cause ──────────────────────────────────────────────────
     candidate_root_causes: list[dict[str, Any]]   # from Root_Cause_Analyzer (unverified)
-    verified_root_causes:  list[dict[str, Any]]   # coordinator-approved subset only
+    verified_root_causes:  list[dict[str, Any]]   # coordinator-verified subset
 
-    # ── Coordinator Decision ──────────────────────────────────────────────────
+    # ── Coordinator Decision (for display / backward compat) ─────────────────
     validation_decision: str   # "NEEDS_HUMAN" | "RERUN_AGENT" | "APPROVED"
-    rerun_target:        str   # which agent to re-run (e.g., "technical_analyst")
+    rerun_target:        str   # which agent is currently being retried
 
     # ── Human Questions (coordinator-only) ───────────────────────────────────
-    human_questions: list[str]   # generated ONLY by investigation_coordinator_validate
+    human_questions: list[str]   # generated ONLY in coordinator dispatch phase
 
     # ── Global Review (scoring only) ─────────────────────────────────────────
     review_score:   int    # 0 – 100

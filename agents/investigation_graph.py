@@ -1,39 +1,27 @@
 """
-agents/investigation_graph.py — Coordinator-Centric Multi-Agent Investigation Platform.
+agents/investigation_graph.py — Hub-and-Spoke Coordinator-Centric Investigation Platform.
 
 Topology:
-    START
-      ↓
-    Investigation_Coordinator (Init)
-      [Classify email | Extract entities | Query all 3 KB collections |
-       Identify known/unknown objects | Build coordinator_context | Schedule agents]
-      ↓ IN_SCOPE / PARTIAL
-    Business_Analyst     ← reads coordinator_context only, no self-retrieval
-      ↓
-    Support_Analyst      ← reads coordinator_context only
-      ↓
-    Technical_Analyst    ← reads coordinator_context only
-      ↓
-    Evidence_Collector   ← reads coordinator_context + analyst outputs
-      ↓
-    Root_Cause_Analyzer  ← returns candidate_root_causes (NOT verified)
-      ↓
-    Investigation_Coordinator (Validate)
-      [Cross-validate claims against coordinator_context |
-       Verify root causes against known_objects |
-       ONLY node allowed to generate human_questions]
-      ├─ NEEDS_HUMAN  → Human_Review → END
-      ├─ RERUN_AGENT  → [target agent] → … → Coordinator_Validate (loop, max 2×)
-      └─ APPROVED     → Global_Reviewer (score only) → Reporter → END
-
-    OUT_OF_SCOPE from Init → Human_Review → END
+    START → Investigation_Coordinator  (coordinator_phase="planning")
+              ↓  next_action = first analyst | "Human_Review"
+           [Business_Analyst | Support_Analyst | Technical_Analyst]
+              ↓  back-edge → Coordinator  (coordinator_phase="dispatching")
+           Investigation_Coordinator evaluates → dispatches next analyst or Evidence_Collector
+              ↓  …
+           Evidence_Collector → Coordinator → Root_Cause_Analyzer → Coordinator
+              ↓  next_action = "Global_Reviewer" | "Technical_Analyst" (retry) | "Human_Review"
+           Global_Reviewer → Coordinator → Reporter → END
+           Human_Review → END
 
 Design invariants:
-    1. Coordinator builds all context upfront — agents READ, never retrieve
-    2. Root_Cause_Analyzer returns candidates only — coordinator verifies
-    3. human_questions generated ONLY in Coordinator_Validate
-    4. Global_Reviewer scores only: completeness + writing quality + consistency
-    5. Any claim not found in coordinator_context is marked Unknown, never fabricated
+    1. Single Investigation_Coordinator node — planning phase first call, dispatch phase thereafter
+    2. All analysts + Evidence_Collector + Root_Cause_Analyzer + Global_Reviewer → Coordinator
+    3. next_action (set only by coordinator) drives _route_from_coordinator
+    4. investigation_plan.{pending,completed,retrying,stage} owns all scheduling decisions
+    5. synthesis accumulates quality across agents
+    6. human_questions generated ONLY inside _coordinator_dispatch
+    7. Global_Reviewer scores only — never coordinates flow
+    8. Human_Review packages coordinator content only — no LLM
 """
 
 from __future__ import annotations
@@ -69,8 +57,20 @@ if _ROOT not in sys.path:
 # CONSTANTS
 # =============================================================================
 
-MAX_COORDINATOR_ITERATIONS = 2   # coordinator validate loop cap before force-approve
-PASS_SCORE                 = 70  # minimum global reviewer score (not a gate — just informational)
+MAX_COORDINATOR_ITERATIONS = 2   # retry cap for technical_analyst
+PASS_SCORE                 = 70  # informational — global_reviewer score floor
+
+_PLAN_KEY_TO_NODE: dict[str, str] = {
+    "business_analyst":    "Business_Analyst",
+    "support_analyst":     "Support_Analyst",
+    "technical_analyst":   "Technical_Analyst",
+    "evidence_collector":  "Evidence_Collector",
+    "root_cause_analyzer": "Root_Cause_Analyzer",
+    "global_reviewer":     "Global_Reviewer",
+    "reporter":            "Reporter",
+    "human_review":        "Human_Review",
+}
+_NODE_TO_PLAN_KEY = {v: k for k, v in _PLAN_KEY_TO_NODE.items()}
 
 
 # =============================================================================
@@ -389,7 +389,143 @@ def _schedule_agents(category: str, scope_status: str) -> dict[str, bool]:
 
 
 # =============================================================================
-# COORDINATOR VALIDATE — PRIVATE HELPERS
+# HUB-AND-SPOKE COORDINATOR HELPERS
+# =============================================================================
+
+def _create_investigation_plan(category: str) -> dict:
+    """Build the initial investigation plan based on email category."""
+    _ANALYST_SCHEDULE: dict[str, list[str]] = {
+        "feature_request":       ["business_analyst", "technical_analyst"],
+        "bug_report":            ["business_analyst", "support_analyst", "technical_analyst"],
+        "support_request":       ["business_analyst", "support_analyst"],
+        "architecture_review":   ["business_analyst", "technical_analyst"],
+        "investigation_request": ["business_analyst", "support_analyst", "technical_analyst"],
+        "general_question":      ["business_analyst"],
+    }
+    analysts = list(_ANALYST_SCHEDULE.get(category, ["business_analyst", "technical_analyst"]))
+    return {
+        "pending":   analysts,   # queued agent keys
+        "completed": [],         # finished agent keys
+        "skipped":   [],
+        "retrying":  {},         # {"technical_analyst": retry_count}
+        "current":   None,       # who is dispatched / just returned
+        "stage":     "analysts", # "analysts"|"evidence"|"root_cause"|"review"|"terminal"
+    }
+
+
+def _evaluate_agent_output(
+    plan_key: str,
+    state:    InvestigationState,
+    ctx:      dict[str, Any],
+) -> dict[str, Any]:
+    """Evaluate quality of the most recently returned agent's output."""
+    all_ctx = " ".join([
+        ctx.get("business_context",    ""),
+        ctx.get("technical_context",   ""),
+        ctx.get("source_code_context", ""),
+    ])
+    quality: dict[str, Any] = {"confidence": 0.5, "unknown_claims": []}
+
+    if plan_key == "business_analyst":
+        out = state.get("business_analyst_output") or {}
+        quality["confidence"] = float(out.get("confidence", 0.5))
+        areas = [str(f.get("area", "")) for f in (out.get("findings") or []) if f.get("area")]
+        _, quality["unknown_claims"] = _verify_claims(areas, all_ctx)
+
+    elif plan_key == "support_analyst":
+        out = state.get("support_analyst_output") or {}
+        quality["confidence"] = float(out.get("confidence", 0.5))
+
+    elif plan_key == "technical_analyst":
+        out = state.get("technical_analyst_output") or {}
+        quality["confidence"] = float(out.get("confidence", 0.5))
+        code  = out.get("code_impact") or {}
+        arch  = out.get("arch_impact") or {}
+        claims = (
+            list(code.get("affected_files",      [])) +
+            list(code.get("affected_functions",  [])) +
+            list(arch.get("components_affected", []))
+        )
+        _, quality["unknown_claims"] = _verify_claims(claims, all_ctx)
+
+    elif plan_key == "evidence_collector":
+        quality["confidence"] = float(state.get("evidence_confidence", 0.5))
+
+    elif plan_key == "root_cause_analyzer":
+        quality["confidence"]  = float(state.get("root_cause_confidence", 0.5))
+        candidates    = state.get("candidate_root_causes") or []
+        known_objects = list(ctx.get("known_objects") or [])
+        quality["verified_rcs"] = [
+            rc for rc in candidates
+            if _verify_root_cause(rc, all_ctx, known_objects)
+        ]
+
+    return quality
+
+
+def _decide_next_action(
+    plan:      dict[str, Any],
+    quality:   dict[str, Any],
+    synthesis: dict[str, Any],
+) -> tuple[str, dict[str, Any]]:
+    """
+    Stage machine: decide next action and advance plan.
+    Returns (next_action_str, updated_plan).
+    """
+    plan  = {k: (list(v) if isinstance(v, list) else dict(v) if isinstance(v, dict) else v)
+             for k, v in plan.items()}
+    stage = plan.get("stage", "analysts")
+
+    if stage == "analysts":
+        pending = list(plan.get("pending", []))
+        if pending:
+            next_key        = pending[0]
+            plan["pending"] = pending[1:]
+            plan["current"] = next_key
+            return _PLAN_KEY_TO_NODE[next_key], plan
+        plan["stage"]   = "evidence"
+        plan["current"] = "evidence_collector"
+        return "Evidence_Collector", plan
+
+    if stage == "evidence":
+        plan["stage"]   = "root_cause"
+        plan["current"] = "root_cause_analyzer"
+        return "Root_Cause_Analyzer", plan
+
+    if stage == "root_cause":
+        verified_rcs = quality.get("verified_rcs", [])
+        retrying     = dict(plan.get("retrying", {}))
+        tech_quality = synthesis.get("quality_by_agent", {}).get("technical_analyst", {})
+        tech_unknown = tech_quality.get("unknown_claims", [])
+
+        if verified_rcs:
+            plan["stage"]   = "review"
+            plan["current"] = "global_reviewer"
+            return "Global_Reviewer", plan
+
+        retry_count = retrying.get("technical_analyst", 0)
+        if len(tech_unknown) > 3 and retry_count < 1:
+            retrying["technical_analyst"] = retry_count + 1
+            plan["retrying"] = retrying
+            plan["stage"]    = "analysts"
+            plan["pending"]  = ["technical_analyst"]
+            plan["current"]  = "technical_analyst"
+            return "Technical_Analyst", plan
+
+        plan["stage"]   = "terminal"
+        plan["current"] = "human_review"
+        return "Human_Review", plan
+
+    if stage == "review":
+        plan["stage"]   = "terminal"
+        plan["current"] = "reporter"
+        return "Reporter", plan
+
+    return "Human_Review", plan
+
+
+# =============================================================================
+# COORDINATOR VALIDATE — PRIVATE HELPERS (cross-validation utilities)
 # =============================================================================
 
 def _extract_proper_nouns(text: str) -> list[str]:
@@ -498,18 +634,17 @@ Yêu cầu:
 
 
 # =============================================================================
-# NODE 1 — INVESTIGATION COORDINATOR (INITIALIZE)
+# NODE 1 — INVESTIGATION COORDINATOR (unified planning + dispatch)
 # =============================================================================
 
-@traceable(name="Investigation_Coordinator_Init", tags=["coordinator", "init"])
-def investigation_coordinator_init(state: InvestigationState) -> dict:
+def _coordinator_planning(state: InvestigationState) -> dict:
     """
-    Coordinator initialization phase. Single node; 5 internal steps:
+    First coordinator call (coordinator_phase="planning"):
       1. Email classification (heuristic → LLM fallback)
       2. Entity extraction (LLM, intake model)
       3. KB retrieval from all 3 collections, multi-query, deduped
       4. Knowledge boundary: known_objects, unknown_objects, scope_status
-      5. Agent scheduling based on category + scope
+      5. Create investigation_plan; set next_action to first agent
     Sets coordinator_context — unified read-only context for all downstream agents.
     """
     t0  = time.perf_counter()
@@ -517,37 +652,48 @@ def investigation_coordinator_init(state: InvestigationState) -> dict:
 
     if not raw:
         reason = "Email đầu vào rỗng — không thể điều tra"
+        empty_plan = {
+            "pending": [], "completed": [], "skipped": [], "retrying": {},
+            "current": None, "stage": "terminal",
+        }
         return {
             "scope_status":    "OUT_OF_SCOPE",
             "boundary_reason": reason,
             "human_questions": ["Email đầu vào rỗng. Vui lòng cung cấp nội dung email cụ thể."],
             "agent_schedule":  {"business": False, "support": False, "technical": False},
-            "coordinator_context": {"email": "", "category": "unknown", "business_context": "",
-                                    "technical_context": "", "source_code_context": "",
-                                    "known_objects": [], "unknown_objects": [], "scope_status": "OUT_OF_SCOPE"},
+            "coordinator_context": {
+                "email": "", "category": "unknown",
+                "business_context": "", "technical_context": "", "source_code_context": "",
+                "known_objects": [], "unknown_objects": [], "scope_status": "OUT_OF_SCOPE",
+            },
+            "coordinator_phase":          "done",
+            "investigation_plan":         empty_plan,
+            "dispatch_history":           [],
+            "next_action":                "Human_Review",
+            "synthesis":                  {"quality_by_agent": {}, "unknown_claims": [], "overall_confidence": 0.0},
             "coordinator_iteration":      0,
             "candidate_root_causes":      [],
             "verified_root_causes":       [],
             "coordinator_validation_log": [],
             "coordinator_feedback":       "",
-            "investigation_logs": [f"[Coordinator:Init] {reason}"],
+            "investigation_logs": [f"[Coordinator:Planning] {reason}"],
         }
 
-    logs = _append_log(state, "[Coordinator:Init] Bắt đầu khởi tạo điều tra")
+    logs = _append_log(state, "[Coordinator:Planning] Bắt đầu khởi tạo điều tra")
     llm_intake = LLMRouter.get("intake")
 
-    # Step 1: Classify
+    # 1. Classify
     category, confidence, reasoning = _classify_email(llm_intake, raw)
-    logs.append(f"[Coordinator:Init] category={category} confidence={confidence:.2f}")
+    logs.append(f"[Coordinator:Planning] category={category} confidence={confidence:.2f}")
 
-    # Step 2: Extract entities
+    # 2. Extract entities
     entities = _extract_entities(llm_intake, raw, category)
-    logs.append(f"[Coordinator:Init] entities ({len(entities)}): {entities[:6]}")
+    logs.append(f"[Coordinator:Planning] entities ({len(entities)}): {entities[:6]}")
 
-    # Step 3: Build KB context (all 3 collections)
+    # 3. Build KB context (all 3 collections)
     ctx = _build_coordinator_context(raw, category, entities)
 
-    # Step 4: Boundary check
+    # 4. Boundary check
     known   = _identify_known_objects(entities, ctx)
     unknown = [e for e in entities if e not in known]
 
@@ -567,14 +713,34 @@ def investigation_coordinator_init(state: InvestigationState) -> dict:
     ctx["unknown_objects"] = unknown
     ctx["scope_status"]    = scope
 
-    # Step 5: Schedule agents
+    # 5. Create plan and first dispatch
+    inv_id   = f"INV-{uuid.uuid4().hex[:8].upper()}"
     schedule = _schedule_agents(category, scope)
 
-    inv_id  = f"INV-{uuid.uuid4().hex[:8].upper()}"
+    if scope == "OUT_OF_SCOPE":
+        plan = {
+            "pending": [], "completed": [], "skipped": [], "retrying": {},
+            "current": None, "stage": "terminal",
+        }
+        next_action   = "Human_Review"
+        next_phase    = "done"
+        human_qs: list[str] = [
+            f"Email có liên quan đến '{category}' nhưng không tìm thấy thực thể nào trong KB. "
+            "Vui lòng xác nhận đây có thuộc phạm vi hệ thống Gift-Shop POS không?"
+        ]
+    else:
+        plan  = _create_investigation_plan(category)
+        # Pop first agent directly into dispatch
+        first_key       = plan["pending"][0]
+        plan["pending"] = plan["pending"][1:]
+        plan["current"] = first_key
+        next_action     = _PLAN_KEY_TO_NODE[first_key]
+        next_phase      = "dispatching"
+        human_qs        = []
+
     elapsed = time.perf_counter() - t0
     logs.append(
-        f"[Coordinator:Init] id={inv_id} scope={scope} known={len(known)} "
-        f"schedule={schedule} ({elapsed:.2f}s)"
+        f"[Coordinator:Planning] id={inv_id} scope={scope} first_action={next_action} ({elapsed:.2f}s)"
     )
 
     return {
@@ -588,21 +754,155 @@ def investigation_coordinator_init(state: InvestigationState) -> dict:
         "boundary_reason":            boundary_reason,
         "agent_schedule":             schedule,
         "coordinator_context":        ctx,
+        "coordinator_phase":          next_phase,
+        "investigation_plan":         plan,
+        "dispatch_history":           [{"phase": "planning", "category": category, "scope": scope, "first_action": next_action}],
+        "next_action":                next_action,
+        "synthesis":                  {"quality_by_agent": {}, "unknown_claims": [], "overall_confidence": 0.5},
         "coordinator_iteration":      0,
         "candidate_root_causes":      [],
         "verified_root_causes":       [],
-        "human_questions":            [],
+        "human_questions":            human_qs,
         "coordinator_validation_log": [],
         "coordinator_feedback":       "",
         "investigation_logs":         logs,
-        "execution_times":            _update_times(state, "Coordinator_Init", elapsed),
+        "execution_times":            _update_times(state, "Coordinator_Planning", elapsed),
         "metadata": {
             **(state.get("metadata") or {}),
             "investigation_id": inv_id,
-            "category": category,
-            "scope": scope,
+            "category":         category,
+            "scope":            scope,
         },
     }
+
+
+def _coordinator_dispatch(state: InvestigationState) -> dict:
+    """
+    Subsequent coordinator calls (coordinator_phase="dispatching"):
+      1. Identify which agent just returned (plan["current"])
+      2. Evaluate that agent's output quality
+      3. Update synthesis
+      4. Decide next action via stage machine (_decide_next_action)
+      5. Set next_action, generate human_questions if routing to Human_Review
+    """
+    t0        = time.perf_counter()
+    iteration = state.get("coordinator_iteration", 0)
+    plan      = dict(state.get("investigation_plan") or {})
+    ctx       = state.get("coordinator_context") or {}
+    synthesis = dict(state.get("synthesis") or {
+        "quality_by_agent": {}, "unknown_claims": [], "overall_confidence": 0.5,
+    })
+    dispatch_history = list(state.get("dispatch_history") or [])
+    val_log          = list(state.get("coordinator_validation_log") or [])
+
+    last_agent = plan.get("current")
+    logs = _append_log(
+        state,
+        f"[Coordinator:Dispatch] agent={last_agent} stage={plan.get('stage')} iter={iteration}",
+    )
+
+    # Mark completed
+    completed = list(plan.get("completed", []))
+    if last_agent:
+        completed.append(last_agent)
+    plan["completed"] = completed
+
+    # Evaluate last agent output
+    quality: dict[str, Any] = {}
+    if last_agent and (last_agent in _NODE_TO_PLAN_KEY or last_agent in _PLAN_KEY_TO_NODE):
+        quality = _evaluate_agent_output(last_agent, state, ctx)
+        by_agent = dict(synthesis.get("quality_by_agent", {}))
+        by_agent[last_agent] = quality
+        synthesis["quality_by_agent"] = by_agent
+        synthesis["unknown_claims"] = list(set(
+            list(synthesis.get("unknown_claims", [])) +
+            list(quality.get("unknown_claims", []))
+        ))
+
+    # Build coordinator feedback if technical claims were wrong
+    feedback  = ""
+    tech_unknown = quality.get("unknown_claims", [])
+    if tech_unknown and last_agent == "technical_analyst":
+        feedback = (
+            f"Vòng trước bạn đề cập items không tồn tại trong KB: "
+            f"{', '.join(tech_unknown[:5])}. "
+            "Lần này chỉ sử dụng items có trong source_code_context và technical_context."
+        )
+
+    # Promote verified root causes when returning from root_cause_analyzer
+    verified_rcs  = list(state.get("verified_root_causes") or [])
+    if last_agent == "root_cause_analyzer":
+        verified_rcs = list(quality.get("verified_rcs", []))
+
+    # Decide next action
+    next_action, plan = _decide_next_action(plan, quality, synthesis)
+
+    # Generate human questions only when escalating
+    human_qs = list(state.get("human_questions") or [])
+    if next_action == "Human_Review" and not human_qs:
+        all_unknown = list(set(
+            list(state.get("unknown_objects") or []) +
+            list(synthesis.get("unknown_claims", []))
+        ))
+        llm_intake = LLMRouter.get("intake")
+        human_qs = _generate_human_questions(
+            llm_intake,
+            unknown_objects=all_unknown,
+            unknown_claims=list(synthesis.get("unknown_claims", [])),
+            candidates=state.get("candidate_root_causes") or [],
+            ctx=ctx,
+        )
+
+    # Backward-compat: map next_action to validation_decision
+    if next_action == "Human_Review":
+        decision = "NEEDS_HUMAN"
+    elif next_action in ("Technical_Analyst", "Support_Analyst", "Business_Analyst"):
+        decision = "RERUN_AGENT"
+    else:
+        decision = "APPROVED"
+
+    dispatch_entry: dict[str, Any] = {
+        "iteration":             iteration,
+        "last_agent":            last_agent,
+        "quality_confidence":    quality.get("confidence", 0.5),
+        "unknown_claims_count":  len(quality.get("unknown_claims", [])),
+        "next_action":           next_action,
+        "stage":                 plan.get("stage"),
+        "verified_rcs":          len(verified_rcs),
+    }
+    dispatch_history.append(dispatch_entry)
+    val_log.append(dispatch_entry)
+
+    elapsed = time.perf_counter() - t0
+    logs.append(
+        f"[Coordinator:Dispatch] → {next_action} (iter={iteration}, decision={decision}) ({elapsed:.2f}s)"
+    )
+
+    return {
+        "coordinator_phase":          "done" if next_action in ("Reporter", "Human_Review") else "dispatching",
+        "investigation_plan":         plan,
+        "next_action":                next_action,
+        "synthesis":                  synthesis,
+        "dispatch_history":           dispatch_history,
+        "coordinator_iteration":      iteration + 1,
+        "coordinator_feedback":       feedback,
+        "verified_root_causes":       verified_rcs,
+        "validation_decision":        decision,
+        "rerun_target":               _NODE_TO_PLAN_KEY.get(next_action, "") if decision == "RERUN_AGENT" else "",
+        "human_questions":            human_qs,
+        "coordinator_validation_log": val_log,
+        "investigation_logs":         logs,
+        "execution_times":            _update_times(state, "Coordinator_Dispatch", elapsed),
+    }
+
+
+@traceable(name="Investigation_Coordinator", tags=["coordinator"])
+def investigation_coordinator(state: InvestigationState) -> dict:
+    """Hub-and-spoke coordinator. Routes by coordinator_phase: planning → dispatch."""
+    phase = state.get("coordinator_phase", "planning")
+    if phase == "planning":
+        return _coordinator_planning(state)
+    return _coordinator_dispatch(state)
 
 
 # =============================================================================
@@ -1022,145 +1322,6 @@ Trả về JSON:
 
 
 # =============================================================================
-# NODE 7 — INVESTIGATION COORDINATOR (VALIDATE)
-# =============================================================================
-
-@traceable(name="Investigation_Coordinator_Validate", tags=["coordinator", "validate"])
-def investigation_coordinator_validate(state: InvestigationState) -> dict:
-    """
-    Coordinator validation phase. Three internal steps:
-      1. Extract all technical claims from analyst outputs
-      2. Cross-validate claims against coordinator_context (KB cross-reference)
-      3. Verify candidate root causes — promote verified ones
-
-    Decision:
-      APPROVED     → ≥1 verified root cause
-      RERUN_AGENT  → too many unknown technical claims AND under iteration cap
-      NEEDS_HUMAN  → no verifiable root causes (generates human_questions — ONLY node allowed)
-
-    Increments coordinator_iteration each call.
-    """
-    t0        = time.perf_counter()
-    iteration = state.get("coordinator_iteration", 0)
-    logs      = _append_log(
-        state,
-        f"[Coordinator:Validate] Validating outputs (iteration={iteration})",
-    )
-
-    ctx = state.get("coordinator_context") or {}
-    known_objects = list(ctx.get("known_objects") or [])
-
-    all_ctx_text = " ".join([
-        ctx.get("business_context",    ""),
-        ctx.get("technical_context",   ""),
-        ctx.get("source_code_context", ""),
-    ])
-
-    # ── 1. Extract claims ────────────────────────────────────────────────────
-    tech_out  = state.get("technical_analyst_output") or {}
-    biz_out   = state.get("business_analyst_output")  or {}
-
-    code_impact      = tech_out.get("code_impact") or {}
-    arch_impact      = tech_out.get("arch_impact") or {}
-    claimed_files    = list(code_impact.get("affected_files",     []))
-    claimed_fns      = list(code_impact.get("affected_functions", []))
-    claimed_comps    = list(arch_impact.get("components_affected", []))
-    claimed_biz_areas = [
-        str(f.get("area", "")) for f in (biz_out.get("findings") or []) if f.get("area")
-    ]
-
-    technical_claims = claimed_files + claimed_fns + claimed_comps
-
-    # ── 2. Cross-validate claims ─────────────────────────────────────────────
-    _, unknown_technical = _verify_claims(technical_claims, all_ctx_text)
-    _, unknown_biz       = _verify_claims(claimed_biz_areas, all_ctx_text)
-    all_unknown_claims   = unknown_technical + unknown_biz
-
-    # ── 3. Verify candidate root causes ──────────────────────────────────────
-    candidates    = state.get("candidate_root_causes") or []
-    verified_rcs: list[dict] = []
-    for rc in candidates:
-        if _verify_root_cause(rc, all_ctx_text, known_objects):
-            verified_rcs.append(rc)
-
-    # Log validation entry
-    val_entry: dict[str, Any] = {
-        "iteration":             iteration,
-        "unknown_technical":     unknown_technical,
-        "unknown_biz":           unknown_biz,
-        "verified_rcs":          len(verified_rcs),
-        "unverified_rcs":        len(candidates) - len(verified_rcs),
-    }
-
-    # ── 4. Update unknown objects ─────────────────────────────────────────────
-    new_unknown = list(set(
-        list(state.get("unknown_objects") or []) + all_unknown_claims
-    ))
-
-    # ── 5. Build coordinator feedback for re-run ──────────────────────────────
-    feedback = ""
-    if unknown_technical:
-        bad_list = ", ".join(unknown_technical[:5])
-        feedback = (
-            f"Vòng trước bạn đề cập files/functions không tồn tại trong KB: {bad_list}. "
-            "Lần này chỉ sử dụng files/functions có trong source_code_context hoặc technical_context. "
-            "Nếu không tìm thấy → ghi 'Không xác định được từ KB'."
-        )
-
-    # ── 6. Decision ──────────────────────────────────────────────────────────
-    decision     = "APPROVED"
-    rerun_target = ""
-    human_qs     = list(state.get("human_questions") or [])
-
-    if verified_rcs:
-        decision = "APPROVED"
-        logs.append(f"[Coordinator:Validate] APPROVED — {len(verified_rcs)} verified root cause(s)")
-
-    elif len(unknown_technical) > 3 and iteration < MAX_COORDINATOR_ITERATIONS:
-        decision     = "RERUN_AGENT"
-        rerun_target = "technical_analyst"
-        logs.append(
-            f"[Coordinator:Validate] RERUN_AGENT={rerun_target} "
-            f"— {len(unknown_technical)} unknown technical claims"
-        )
-
-    else:
-        decision = "NEEDS_HUMAN"
-        llm      = LLMRouter.get("intake")
-        human_qs = _generate_human_questions(
-            llm,
-            unknown_objects=new_unknown,
-            unknown_claims=all_unknown_claims,
-            candidates=candidates,
-            ctx=ctx,
-        )
-        logs.append(
-            f"[Coordinator:Validate] NEEDS_HUMAN — {len(human_qs)} questions generated"
-        )
-
-    elapsed  = time.perf_counter() - t0
-    val_log  = list(state.get("coordinator_validation_log") or [])
-    val_log.append(val_entry)
-
-    logs.append(
-        f"[Coordinator:Validate] decision={decision} iteration={iteration} ({elapsed:.2f}s)"
-    )
-
-    return {
-        "verified_root_causes":       verified_rcs,
-        "unknown_objects":            new_unknown,
-        "validation_decision":        decision,
-        "rerun_target":               rerun_target,
-        "coordinator_feedback":       feedback,
-        "human_questions":            human_qs,
-        "coordinator_iteration":      iteration + 1,
-        "coordinator_validation_log": val_log,
-        "investigation_logs":         logs,
-        "execution_times":            _update_times(state, "Coordinator_Validate", elapsed),
-    }
-
-
-# =============================================================================
 # NODE 8 — GLOBAL REVIEWER (SCORING ONLY)
 # =============================================================================
 
@@ -1512,48 +1673,14 @@ def human_review(state: InvestigationState) -> dict:
 
 
 # =============================================================================
-# ROUTING FUNCTIONS
+# ROUTING
 # =============================================================================
 
-def _route_after_init(state: InvestigationState) -> str:
-    """OUT_OF_SCOPE → Human_Review immediately. Otherwise → Business_Analyst."""
-    if state.get("scope_status") == "OUT_OF_SCOPE":
-        logger.info("Coordinator_Init → OUT_OF_SCOPE → Human_Review")
-        return "Human_Review"
-    logger.info("Coordinator_Init → %s → Business_Analyst", state.get("scope_status"))
-    return "Business_Analyst"
-
-
-def _route_after_coordinator_validate(state: InvestigationState) -> str:
-    """
-    NEEDS_HUMAN  → Human_Review
-    RERUN_AGENT  → specific agent (iteration-capped)
-    APPROVED / cap reached → Global_Reviewer
-    """
-    decision  = state.get("validation_decision", "APPROVED")
-    rerun     = state.get("rerun_target", "")
-    iteration = state.get("coordinator_iteration", 0)
-
-    if decision == "NEEDS_HUMAN":
-        logger.info("Coordinator_Validate → NEEDS_HUMAN → Human_Review")
-        return "Human_Review"
-
-    _NODE_MAP: dict[str, str] = {
-        "business_analyst":   "Business_Analyst",
-        "support_analyst":    "Support_Analyst",
-        "technical_analyst":  "Technical_Analyst",
-        "evidence_collector": "Evidence_Collector",
-        "root_cause_analyzer": "Root_Cause_Analyzer",
-    }
-    if decision == "RERUN_AGENT" and iteration <= MAX_COORDINATOR_ITERATIONS and rerun in _NODE_MAP:
-        target = _NODE_MAP[rerun]
-        logger.info("Coordinator_Validate → RERUN_AGENT → %s (iter=%d)", target, iteration)
-        return target
-
-    logger.info(
-        "Coordinator_Validate → APPROVED (or cap) → Global_Reviewer (iter=%d)", iteration
-    )
-    return "Global_Reviewer"
+def _route_from_coordinator(state: InvestigationState) -> str:
+    """Single routing function — reads next_action set exclusively by coordinator."""
+    action = state.get("next_action", "Human_Review")
+    logger.info("Coordinator → %s", action)
+    return action
 
 
 # =============================================================================
@@ -1562,52 +1689,38 @@ def _route_after_coordinator_validate(state: InvestigationState) -> str:
 
 def build_investigation_graph() -> StateGraph:
     """
-    Build the Coordinator-Centric Investigation Graph (uncompiled).
+    Build the Hub-and-Spoke Investigation Graph (uncompiled).
 
-    Nodes: 10
-        Coordinator_Init
-        → Business_Analyst → Support_Analyst → Technical_Analyst
-        → Evidence_Collector → Root_Cause_Analyzer
-        → Coordinator_Validate
-            ├─ NEEDS_HUMAN  → Human_Review → END
-            ├─ RERUN_AGENT  → [target]  → … → Coordinator_Validate (loop)
-            └─ APPROVED     → Global_Reviewer → Reporter → END
+    Nodes: 9
+        Investigation_Coordinator (unified planning + dispatch)
+        Business_Analyst | Support_Analyst | Technical_Analyst
+        Evidence_Collector | Root_Cause_Analyzer
+        Global_Reviewer
+        Reporter (terminal → END)
+        Human_Review (terminal → END)
+
+    All non-terminal agents return to Investigation_Coordinator via back-edge.
     """
     g = StateGraph(InvestigationState)
 
     # ── Register nodes ────────────────────────────────────────────────────────
-    g.add_node("Coordinator_Init",     investigation_coordinator_init)
-    g.add_node("Business_Analyst",     business_analyst)
-    g.add_node("Support_Analyst",      support_analyst)
-    g.add_node("Technical_Analyst",    technical_analyst)
-    g.add_node("Evidence_Collector",   evidence_collector)
-    g.add_node("Root_Cause_Analyzer",  root_cause_analyzer)
-    g.add_node("Coordinator_Validate", investigation_coordinator_validate)
-    g.add_node("Global_Reviewer",      global_reviewer)
-    g.add_node("Reporter",             reporter)
-    g.add_node("Human_Review",         human_review)
+    g.add_node("Investigation_Coordinator", investigation_coordinator)
+    g.add_node("Business_Analyst",          business_analyst)
+    g.add_node("Support_Analyst",           support_analyst)
+    g.add_node("Technical_Analyst",         technical_analyst)
+    g.add_node("Evidence_Collector",        evidence_collector)
+    g.add_node("Root_Cause_Analyzer",       root_cause_analyzer)
+    g.add_node("Global_Reviewer",           global_reviewer)
+    g.add_node("Reporter",                  reporter)
+    g.add_node("Human_Review",              human_review)
 
     # ── Entry ─────────────────────────────────────────────────────────────────
-    g.add_edge(START, "Coordinator_Init")
+    g.add_edge(START, "Investigation_Coordinator")
 
-    # ── After init: IN_SCOPE → analysts; OUT_OF_SCOPE → human ────────────────
+    # ── Coordinator → any node via next_action ─────────────────────────────────
     g.add_conditional_edges(
-        "Coordinator_Init",
-        _route_after_init,
-        {"Business_Analyst": "Business_Analyst", "Human_Review": "Human_Review"},
-    )
-
-    # ── Sequential analyst pipeline ───────────────────────────────────────────
-    g.add_edge("Business_Analyst",    "Support_Analyst")
-    g.add_edge("Support_Analyst",     "Technical_Analyst")
-    g.add_edge("Technical_Analyst",   "Evidence_Collector")
-    g.add_edge("Evidence_Collector",  "Root_Cause_Analyzer")
-    g.add_edge("Root_Cause_Analyzer", "Coordinator_Validate")
-
-    # ── Coordinator validate → multi-way routing ──────────────────────────────
-    g.add_conditional_edges(
-        "Coordinator_Validate",
-        _route_after_coordinator_validate,
+        "Investigation_Coordinator",
+        _route_from_coordinator,
         {
             "Business_Analyst":    "Business_Analyst",
             "Support_Analyst":     "Support_Analyst",
@@ -1615,12 +1728,17 @@ def build_investigation_graph() -> StateGraph:
             "Evidence_Collector":  "Evidence_Collector",
             "Root_Cause_Analyzer": "Root_Cause_Analyzer",
             "Global_Reviewer":     "Global_Reviewer",
+            "Reporter":            "Reporter",
             "Human_Review":        "Human_Review",
         },
     )
 
-    # ── Final path ────────────────────────────────────────────────────────────
-    g.add_edge("Global_Reviewer", "Reporter")
+    # ── Hub-and-spoke back-edges: all non-terminal agents → Coordinator ────────
+    for _agent_node in [
+        "Business_Analyst", "Support_Analyst", "Technical_Analyst",
+        "Evidence_Collector", "Root_Cause_Analyzer", "Global_Reviewer",
+    ]:
+        g.add_edge(_agent_node, "Investigation_Coordinator")
 
     # ── Terminal nodes ─────────────────────────────────────────────────────────
     g.add_edge("Reporter",     END)
@@ -1633,7 +1751,7 @@ def build_investigation_graph() -> StateGraph:
 try:
     investigation_graph = build_investigation_graph().compile()
     logger.info(
-        "investigation_graph compiled — 10 nodes, coordinator-centric, "
+        "investigation_graph compiled — 9 nodes, hub-and-spoke, "
         "max_iterations=%d", MAX_COORDINATOR_ITERATIONS
     )
 except Exception as _exc:
