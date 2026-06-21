@@ -389,6 +389,221 @@ def _schedule_agents(category: str, scope_status: str) -> dict[str, bool]:
 
 
 # =============================================================================
+# ANTI-HALLUCINATION HELPERS
+# =============================================================================
+
+def _validate_no_category(output: dict[str, Any], email_category: str) -> list[str]:
+    """
+    Check that email_category does not appear as a feature/module/domain value
+    in agent output.  Returns a list of violation descriptions (empty = clean).
+    """
+    cat = email_category.lower()
+    violations: list[str] = []
+    _CHECK_FIELDS = [
+        "business_domain", "affected_feature",
+        "known_modules", "candidate_modules", "unknown_modules",
+    ]
+    for field in _CHECK_FIELDS:
+        val = output.get(field)
+        if isinstance(val, str) and cat in val.lower():
+            violations.append(f"{field}='{val}' contains email_category '{email_category}'")
+        elif isinstance(val, list):
+            for item in val:
+                if isinstance(item, str) and cat in item.lower():
+                    violations.append(f"{field} item '{item}' contains email_category")
+    return violations
+
+
+def _clean_category(value: Any, email_category: str) -> Any:
+    """Return None if value is a string containing email_category; else return value unchanged."""
+    if not value:
+        return value
+    cat = email_category.lower()
+    if isinstance(value, str) and cat in value.lower():
+        return None
+    return value
+
+
+def _merge_agent_output(
+    plan_key:       str,
+    state:          InvestigationState,
+    email_category: str,
+) -> dict[str, Any]:
+    """
+    Coordinator-only merge step.  Reads the agent's structured output from state
+    and returns a dict of structured state field updates.
+
+    This is the ONLY path by which agent outputs become part of InvestigationState.
+    No agent is allowed to read another agent's output bag directly.
+    """
+    cat = email_category.lower()
+    update: dict[str, Any] = {}
+
+    def _strip_cat(lst: list) -> list[str]:
+        return [m for m in (lst or []) if isinstance(m, str) and cat not in m.lower()]
+
+    if plan_key == "business_analyst":
+        out = state.get("business_analyst_output") or {}
+
+        # Contamination check + fix
+        issues = _validate_no_category(out, email_category)
+        if issues:
+            logger.warning("[Coordinator:Merge] business_analyst category contamination: %s", issues)
+
+        update["business_domain"]  = _clean_category(out.get("business_domain", ""), email_category) or ""
+        update["business_process"] = out.get("business_process") or []
+        update["affected_feature"] = _clean_category(out.get("affected_feature"), email_category)
+
+        # Merge known_components (cleaned)
+        new_known = _strip_cat(out.get("known_modules", []))
+        update["known_components"] = list(dict.fromkeys(
+            list(state.get("known_components") or []) + new_known
+        ))
+        update["unknown_components"] = list(dict.fromkeys(
+            list(state.get("unknown_components") or []) + list(out.get("unknown_modules") or [])
+        ))
+
+        # Structured recommendations
+        recs = [
+            {"priority": r.get("priority", "medium"), "action": r.get("action", ""), "rationale": r.get("rationale", "")}
+            for r in (out.get("recommendations") or [])
+        ]
+        update["recommendations"] = list(state.get("recommendations") or []) + recs
+
+        # Structured questions
+        qs = [
+            {"id": q.get("id", f"biz_q{i}"), "question": q.get("question", ""),
+             "context": q.get("context", ""), "urgency": q.get("urgency", "medium")}
+            for i, q in enumerate(out.get("questions") or [])
+        ]
+        if qs:
+            update["questions_to_human"] = list(state.get("questions_to_human") or []) + qs
+
+        # Confidence
+        conf = dict(state.get("confidence") or {})
+        conf["business"] = float(out.get("confidence", 0.5))
+        update["confidence"] = conf
+
+    elif plan_key == "support_analyst":
+        out = state.get("support_analyst_output") or {}
+
+        # Add issue description as a verified fact
+        issue = out.get("issue_description", "")
+        if issue:
+            fact = {"fact": issue, "source": "support_analyst", "confidence": float(out.get("confidence", 0.5))}
+            update["verified_facts"] = list(state.get("verified_facts") or []) + [fact]
+
+        # Severity → priority
+        sev = out.get("severity", "medium")
+        update["priority"] = sev if sev in ("critical", "high", "medium", "low") else "medium"
+
+        # Structured questions from support analyst
+        qs = [
+            {"id": q.get("id", f"sup_q{i}"), "question": q.get("question", ""),
+             "context": q.get("context", ""), "urgency": q.get("urgency", "medium")}
+            for i, q in enumerate(out.get("questions") or [])
+        ]
+        if qs:
+            update["questions_to_human"] = list(state.get("questions_to_human") or []) + qs
+
+    elif plan_key == "technical_analyst":
+        out = state.get("technical_analyst_output") or {}
+
+        # Contamination check
+        issues = _validate_no_category(out, email_category)
+        if issues:
+            logger.warning("[Coordinator:Merge] technical_analyst category contamination: %s", issues)
+
+        cand = _strip_cat(out.get("candidate_modules", []))
+        update["candidate_modules"] = cand
+        update["known_components"]  = list(dict.fromkeys(
+            list(state.get("known_components") or []) + cand
+        ))
+
+        # Architecture components — extract from architecture_impact dict
+        arch_impact = out.get("architecture_impact") or {}
+        arch_comps  = arch_impact.get("components_affected", []) if isinstance(arch_impact, dict) else []
+        if arch_comps:
+            update["architecture_components"] = list(dict.fromkeys(
+                list(state.get("architecture_components") or []) + arch_comps
+            ))
+
+        # Technical findings → verified_facts
+        facts = [
+            {"fact": f.get("finding", ""), "source": "technical_analyst",
+             "confidence": float(f.get("confidence", 0.5))}
+            for f in (out.get("technical_findings") or []) if f.get("finding")
+        ]
+        update["verified_facts"] = list(state.get("verified_facts") or []) + facts
+
+        conf = dict(state.get("confidence") or {})
+        conf["technical"] = float(out.get("confidence", 0.5))
+        update["confidence"] = conf
+
+    elif plan_key == "evidence_collector":
+        out = state.get("evidence_collector_output") or {}
+
+        verified = out.get("verified", [])
+        weak     = out.get("weak", [])
+        missing  = out.get("missing_evidence", [])
+
+        evidence: list[dict] = [
+            {"id": e.get("id", f"ev{i}"), "description": e.get("description", ""),
+             "source": e.get("source", "evidence_collector"),
+             "confidence": float(e.get("confidence", 0.8)), "type": "verified"}
+            for i, e in enumerate(verified)
+        ] + [
+            {"id": e.get("id", f"ev_w{i}"), "description": e.get("description", ""),
+             "source": e.get("source", "evidence_collector"),
+             "confidence": float(e.get("confidence", 0.4)), "type": "weak"}
+            for i, e in enumerate(weak)
+        ]
+
+        update["evidence"]          = evidence
+        update["evidence_list"]     = evidence   # backward compat
+        update["evidence_count"]    = len(evidence)
+        update["evidence_confidence"] = float(out.get("overall_confidence", 0.5))
+        update["missing_evidence"]  = [
+            {"description": m.get("description", ""), "source": m.get("source", "")}
+            for m in (missing or [])
+        ]
+
+        conf = dict(state.get("confidence") or {})
+        conf["evidence"] = float(out.get("overall_confidence", 0.5))
+        update["confidence"] = conf
+
+    elif plan_key == "root_cause_analyzer":
+        out = state.get("root_cause_analyzer_output") or {}
+        cands = out.get("candidate_root_causes", [])
+        normalized = [
+            {
+                "id":                  rc.get("id", f"rc{i}"),
+                "cause":               rc.get("cause", ""),
+                "confidence":          float(rc.get("confidence", 0.5)),
+                "supporting_evidence": rc.get("supporting_evidence", []),
+                "fix_suggestion":      rc.get("fix_suggestion", ""),
+                "priority":            rc.get("priority", "medium"),
+                "category":            rc.get("category", "unknown"),
+                "verified":            False,
+            }
+            for i, rc in enumerate(cands)
+        ]
+        update["candidate_root_causes"] = normalized
+        update["root_cause_confidence"] = float(out.get("overall_confidence", 0.5))
+        update["impact_analysis"]       = out.get("impact_analysis", {})
+
+    elif plan_key == "global_reviewer":
+        out = state.get("global_reviewer_output") or {}
+        update["review_score"]          = max(0, min(100, int(out.get("score", 60))))
+        update["review_notes"]          = out.get("review_notes", "")
+        update["review_hallucinations"] = list(out.get("hallucinations", []))
+        update["review_missing"]        = list(out.get("missing", []))
+        update["review_conflicts"]      = list(out.get("conflicts", []))
+
+    return update
+
+
+# =============================================================================
 # HUB-AND-SPOKE COORDINATOR HELPERS
 # =============================================================================
 
@@ -767,6 +982,22 @@ def _coordinator_planning(state: InvestigationState) -> dict:
         "coordinator_feedback":       "",
         "investigation_logs":         logs,
         "execution_times":            _update_times(state, "Coordinator_Planning", elapsed),
+        # Structured state fields — initialized empty, coordinator populates via _merge_agent_output
+        "business_domain":        "",
+        "business_process":       [],
+        "affected_feature":       None,
+        "known_components":       list(known),
+        "unknown_components":     list(unknown),
+        "candidate_modules":      [],
+        "verified_facts":         [],
+        "evidence":               [],
+        "missing_evidence":       [],
+        "questions_to_human":     [],
+        "recommendations":        [],
+        "confidence":             {"overall": 0.5, "business": 0.5, "technical": 0.5, "evidence": 0.5},
+        "review_hallucinations":  [],
+        "review_missing":         [],
+        "review_conflicts":       [],
         "metadata": {
             **(state.get("metadata") or {}),
             "investigation_id": inv_id,
@@ -807,10 +1038,26 @@ def _coordinator_dispatch(state: InvestigationState) -> dict:
         completed.append(last_agent)
     plan["completed"] = completed
 
-    # Evaluate last agent output
+    email_category = state.get("email_category", "")
+
+    # ── Step 1: Merge agent structured output into state fields ───────────────
+    # This is the ONLY place where agent outputs become InvestigationState fields.
+    merge_update: dict[str, Any] = {}
+    if last_agent and last_agent in _PLAN_KEY_TO_NODE:
+        merge_update = _merge_agent_output(last_agent, state, email_category)
+        if merge_update:
+            logs.append(
+                f"[Coordinator:Dispatch] merged {last_agent} → "
+                f"{list(merge_update.keys())}"
+            )
+
+    # Build a transient merged view for quality evaluation
+    merged_state = {**dict(state), **merge_update}
+
+    # ── Step 2: Evaluate output quality ──────────────────────────────────────
     quality: dict[str, Any] = {}
     if last_agent and (last_agent in _NODE_TO_PLAN_KEY or last_agent in _PLAN_KEY_TO_NODE):
-        quality = _evaluate_agent_output(last_agent, state, ctx)
+        quality = _evaluate_agent_output(last_agent, merged_state, ctx)
         by_agent = dict(synthesis.get("quality_by_agent", {}))
         by_agent[last_agent] = quality
         synthesis["quality_by_agent"] = by_agent
@@ -819,8 +1066,8 @@ def _coordinator_dispatch(state: InvestigationState) -> dict:
             list(quality.get("unknown_claims", []))
         ))
 
-    # Build coordinator feedback if technical claims were wrong
-    feedback  = ""
+    # ── Step 3: Coordinator feedback for retried agents ───────────────────────
+    feedback = ""
     tech_unknown = quality.get("unknown_claims", [])
     if tech_unknown and last_agent == "technical_analyst":
         feedback = (
@@ -829,19 +1076,19 @@ def _coordinator_dispatch(state: InvestigationState) -> dict:
             "Lần này chỉ sử dụng items có trong source_code_context và technical_context."
         )
 
-    # Promote verified root causes when returning from root_cause_analyzer
-    verified_rcs  = list(state.get("verified_root_causes") or [])
+    # ── Step 4: Promote verified root causes ──────────────────────────────────
+    verified_rcs = list(state.get("verified_root_causes") or [])
     if last_agent == "root_cause_analyzer":
         verified_rcs = list(quality.get("verified_rcs", []))
 
-    # Decide next action
+    # ── Step 5: Stage machine → decide next action ────────────────────────────
     next_action, plan = _decide_next_action(plan, quality, synthesis)
 
-    # Generate human questions only when escalating
+    # ── Step 6: Generate human questions only when escalating ─────────────────
     human_qs = list(state.get("human_questions") or [])
     if next_action == "Human_Review" and not human_qs:
         all_unknown = list(set(
-            list(state.get("unknown_objects") or []) +
+            list(merge_update.get("unknown_components", state.get("unknown_objects") or [])) +
             list(synthesis.get("unknown_claims", []))
         ))
         llm_intake = LLMRouter.get("intake")
@@ -853,7 +1100,13 @@ def _coordinator_dispatch(state: InvestigationState) -> dict:
             ctx=ctx,
         )
 
-    # Backward-compat: map next_action to validation_decision
+    # Also flatten questions_to_human → human_questions (flat list, for Human_Review node)
+    if not human_qs:
+        sq = list(merge_update.get("questions_to_human", state.get("questions_to_human") or []))
+        if sq:
+            human_qs = [q.get("question", "") for q in sq if q.get("question")]
+
+    # ── Backward-compat decision label ────────────────────────────────────────
     if next_action == "Human_Review":
         decision = "NEEDS_HUMAN"
     elif next_action in ("Technical_Analyst", "Support_Analyst", "Business_Analyst"):
@@ -879,6 +1132,7 @@ def _coordinator_dispatch(state: InvestigationState) -> dict:
     )
 
     return {
+        **merge_update,  # structured state field updates come first
         "coordinator_phase":          "done" if next_action in ("Reporter", "Human_Review") else "dispatching",
         "investigation_plan":         plan,
         "next_action":                next_action,
@@ -913,64 +1167,82 @@ def investigation_coordinator(state: InvestigationState) -> dict:
 def business_analyst(state: InvestigationState) -> dict:
     """
     Phân tích business impact — reads coordinator_context only, no self-retrieval.
-    Skipped automatically when agent_schedule["business"] = False.
+    Returns structured JSON: business_domain, affected_feature, known_modules, etc.
+    email_category is NEVER used as a feature/module/domain name.
     """
     if not (state.get("agent_schedule") or {}).get("business", True):
         return {}
 
-    t0   = time.perf_counter()
-    logs = _append_log(state, "[Business_Analyst] Phân tích business impact")
-
+    t0       = time.perf_counter()
+    logs     = _append_log(state, "[Business_Analyst] Phân tích business impact")
     ctx      = state.get("coordinator_context") or {}
     body     = ctx.get("email", state.get("raw_email", ""))
+    subject  = state.get("email_subject", "")
     category = state.get("email_category", "")
     feedback = state.get("coordinator_feedback", "")
     biz_ctx  = ctx.get("business_context", "(không có ngữ cảnh)")
+    known_str = ", ".join(list(ctx.get("known_objects") or [])[:15]) or "chưa xác định"
 
-    fb_block = f"\nCoordinator feedback từ vòng trước:\n{feedback}\n" if feedback else ""
+    fb_block = f"\nCoordinator feedback (áp dụng lần này):\n{feedback}\n" if feedback else ""
 
     llm = LLMRouter.get("expert")
 
     system = (
         "Bạn là Business Analyst chuyên nghiệp cho hệ thống Gift-Shop POS. "
-        "Phân tích tác động business DỰA TRÊN ngữ cảnh được cung cấp. "
-        "KHÔNG bịa đặt tên module, service, hay workflow không có trong ngữ cảnh. "
-        "Nếu không có thông tin → ghi 'Không xác định được'. JSON only."
+        "\n"
+        "QUY TẮC BẮT BUỘC:\n"
+        "1. workflow_category (bug_report, feature_request, ...) là NHÃN PHÂN LOẠI WORKFLOW — "
+        "KHÔNG phải tên tính năng hay tên module. "
+        "TUYỆT ĐỐI KHÔNG đặt 'bug_report', 'feature_request', v.v. vào bất kỳ field nào.\n"
+        "2. affected_feature phải là tên tính năng THỰC TẾ trích từ nội dung email "
+        "(ví dụ: 'Quét Mã Vạch', 'Thanh Toán QR', 'Xử Lý Đơn Hàng'). "
+        "Nếu không xác định được → để null.\n"
+        "3. Chỉ liệt kê module/domain CÓ TRONG Knowledge Base. JSON only."
     )
-    user = f"""Phân tích business impact:
+    user = f"""Phân tích Business Impact:
 
-Email (category: {category}):
+=== Email ===
+workflow_category: {category}  ← chỉ để định tuyến, KHÔNG phải tên tính năng
+Subject: {subject}
+Body:
 {body[:2000]}
 {fb_block}
-Ngữ cảnh từ Knowledge Base (business):
+=== Knowledge Base (business domain) ===
 {biz_ctx[:2000]}
 
-Trả về JSON:
+Components đã xác nhận trong KB: {known_str}
+
+Trả về JSON (KHÔNG dùng '{category}' trong bất kỳ field nào):
 {{
-  "findings": [
-    {{"area": "<khu vực có trong ngữ cảnh>", "description": "<phát hiện>", "severity": "<low|medium|high|critical>"}}
-  ],
-  "risks": [{{"risk": "<rủi ro>", "impact": "<tác động>", "probability": "<low|medium|high>"}}],
-  "recommendations": ["<khuyến nghị từ KB>"],
-  "business_impact_summary": "<tóm tắt tác động>",
-  "user_impact": "<tác động người dùng>",
+  "business_domain":  "<domain từ KB — ví dụ: Order Management, Inventory, Payment>",
+  "business_process": ["<quy trình bị ảnh hưởng>"],
+  "affected_feature": "<tên tính năng THỰC TẾ từ email body, hoặc null>",
+  "known_modules":    ["<module CÓ trong KB>"],
+  "unknown_modules":  ["<đề cập trong email nhưng không có trong KB>"],
+  "risks":            [{{"risk": "<rủi ro>", "impact": "<low|medium|high>"}}],
+  "recommendations":  [{{"priority": "<high|medium|low>", "action": "<hành động>", "rationale": "<lý do>"}}],
+  "questions":        [{{"id": "biz_q1", "question": "<câu hỏi>", "context": "<ngữ cảnh>", "urgency": "<high|medium|low>"}}],
   "confidence": <0.0-1.0>
-}}
+}}"""
 
-Quan trọng: chỉ đề cập module/workflow có trong Knowledge Base bên trên."""
-
-    raw    = _llm_invoke(llm, system, user)
+    raw = _llm_invoke(llm, system, user)
     result = _parse_json(raw, {
-        "findings": [{"area": "Không xác định", "description": "Không parse được output", "severity": "medium"}],
-        "risks": [],
-        "recommendations": [],
-        "business_impact_summary": "Cần phân tích thêm",
-        "user_impact": "Chưa xác định",
-        "confidence": 0.5,
+        "business_domain":  "",
+        "business_process": [],
+        "affected_feature": None,
+        "known_modules":    [],
+        "unknown_modules":  [],
+        "risks":            [],
+        "recommendations":  [],
+        "questions":        [],
+        "confidence":       0.5,
     })
 
     elapsed = time.perf_counter() - t0
-    logs.append(f"[Business_Analyst] findings={len(result.get('findings', []))} ({elapsed:.2f}s)")
+    logs.append(
+        f"[Business_Analyst] domain={result.get('business_domain')} "
+        f"feature={result.get('affected_feature')} ({elapsed:.2f}s)"
+    )
 
     return {
         "business_analyst_output": result,
@@ -992,42 +1264,53 @@ def support_analyst(state: InvestigationState) -> dict:
     if not (state.get("agent_schedule") or {}).get("support", True):
         return {}
 
-    t0   = time.perf_counter()
-    logs = _append_log(state, "[Support_Analyst] Phân tích user issue")
-
-    ctx     = state.get("coordinator_context") or {}
-    body    = ctx.get("email", state.get("raw_email", ""))
-    biz_ctx = ctx.get("business_context", "(không có)")
+    t0       = time.perf_counter()
+    logs     = _append_log(state, "[Support_Analyst] Phân tích user issue")
+    ctx      = state.get("coordinator_context") or {}
+    body     = ctx.get("email", state.get("raw_email", ""))
+    category = state.get("email_category", "")
+    biz_ctx  = ctx.get("business_context", "(không có)")
     feedback = state.get("coordinator_feedback", "")
     fb_block = f"\nCoordinator feedback:\n{feedback}\n" if feedback else ""
+
+    # Read structured state fields set by coordinator after business analyst
+    business_domain  = state.get("business_domain", "")
+    affected_feature = state.get("affected_feature")
 
     llm = LLMRouter.get("expert")
 
     system = (
         "Bạn là Support Analyst cho hệ thống Gift-Shop POS. "
-        "Phân tích vấn đề người dùng từ email và Knowledge Base được cung cấp. "
+        "Phân tích vấn đề kỹ thuật từ email và thông tin đã được xác nhận (structured state). "
+        "\nQUY TẮC: workflow_category (bug_report, ...) là NHÃN ĐỊNH TUYẾN, không phải tên tính năng. "
         "KHÔNG bịa thêm thông tin không có trong email hoặc ngữ cảnh. JSON only."
     )
-    user = f"""Phân tích user issue:
+    user = f"""Phân tích User Issue:
 
-Email:
+=== State (từ InvestigationState) ===
+business_domain:  {business_domain or 'chưa xác định'}
+affected_feature: {affected_feature or 'chưa xác định — KHÔNG suy diễn từ workflow_category'}
+workflow_category: {category}  ← chỉ để định tuyến
+
+=== Email Body ===
 {body[:2000]}
 {fb_block}
-Ngữ cảnh KB (business):
+=== Knowledge Base (business context) ===
 {biz_ctx[:1200]}
 
 Trả về JSON:
 {{
-  "issue_description": "<mô tả vấn đề rõ ràng từ email>",
+  "issue_description":  "<mô tả vấn đề rõ ràng từ email>",
   "reproduction_steps": ["<bước 1>", "<bước 2>"],
-  "severity": "<low|medium|high|critical>",
-  "affected_users": "<ước lượng từ email hoặc 'Không xác định được'>",
-  "workaround": "<giải pháp tạm thời từ KB, hoặc null>",
-  "error_messages": ["<thông báo lỗi từ email nếu có>"],
+  "severity":           "<low|medium|high|critical>",
+  "affected_users":     "<ước lượng hoặc 'Không xác định được'>",
+  "workaround":         "<giải pháp tạm thời từ KB, hoặc null>",
+  "error_messages":     ["<thông báo lỗi từ email nếu có>"],
+  "questions":          [{{"id": "sup_q1", "question": "<câu hỏi>", "context": "<ngữ cảnh>", "urgency": "<high|medium|low>"}}],
   "confidence": <0.0-1.0>
 }}"""
 
-    raw    = _llm_invoke(llm, system, user)
+    raw = _llm_invoke(llm, system, user)
     result = _parse_json(raw, {
         "issue_description":  "Không parse được mô tả",
         "reproduction_steps": [],
@@ -1035,6 +1318,7 @@ Trả về JSON:
         "affected_users":     "Không xác định được",
         "workaround":         None,
         "error_messages":     [],
+        "questions":          [],
         "confidence":         0.5,
     })
 
@@ -1063,74 +1347,93 @@ def technical_analyst(state: InvestigationState) -> dict:
         return {}
 
     t0   = time.perf_counter()
-    logs = _append_log(state, "[Technical_Analyst] Phân tích technical impact")
+    logs = _append_log(state, "[Technical_Analyst] Bắt đầu phân tích technical impact")
 
     ctx      = state.get("coordinator_context") or {}
     body     = ctx.get("email", state.get("raw_email", ""))
     code_ctx = ctx.get("source_code_context", "(không có)")
     tech_ctx = ctx.get("technical_context", "(không có)")
+    category = state.get("email_category", "")
     feedback = state.get("coordinator_feedback", "")
     fb_block = (
-        f"\nCoordinator feedback (tránh đặt tên không có trong context):\n{feedback}\n"
+        f"\nCoordinator feedback:\n{feedback}\n"
         if feedback else ""
     )
 
-    # Hint analyst about already-known files + APIs
-    known_objs = ctx.get("known_objects", [])
-    known_files = [o for o in known_objs if any(ext in o for ext in [".py", ".ts", ".js", ".go", ".java", ".sql"])]
-    known_apis  = [o for o in known_objs if re.match(r"(?:GET|POST|PUT|DELETE|PATCH)\s+/", o)]
+    # Read structured state fields set by coordinator (from business_analyst merge)
+    business_domain  = state.get("business_domain", "")
+    affected_feature = state.get("affected_feature")
+    known_components = state.get("known_components") or ctx.get("known_objects", [])
+
+    known_files = [o for o in known_components if any(ext in o for ext in [".py", ".ts", ".js", ".go", ".java", ".sql"])]
+    known_apis  = [o for o in known_components if re.match(r"(?:GET|POST|PUT|DELETE|PATCH)\s+/", o)]
 
     llm = LLMRouter.get("expert")
 
     system = (
-        "Bạn là Technical Analyst cho Gift-Shop POS. "
-        "Chỉ đề cập files, functions, APIs CÓ TRONG source_code_context hoặc technical_context. "
-        "TUYỆT ĐỐI không bịa tên file/function/API không tồn tại. "
-        "Nếu không tìm thấy → ghi 'Không xác định được từ KB'. JSON only."
+        "Bạn là Technical Analyst cho hệ thống Gift-Shop POS. "
+        "Phân tích technical impact từ email và context đã được xác nhận (structured state). "
+        "\nQUY TẮC BẮT BUỘC:\n"
+        "1. workflow_category (bug_report, feature_request, ...) là NHÃN ĐỊNH TUYẾN — "
+        "KHÔNG phải tên module, component, hay tính năng.\n"
+        "2. candidate_modules chỉ được liệt kê modules CÓ TRONG source_code_context hoặc technical_context.\n"
+        "3. technical_findings chỉ mô tả files, functions, APIs CÓ TRONG context được cung cấp.\n"
+        "4. Nếu không tìm thấy → ghi 'Không xác định được từ KB'. JSON only."
     )
-    user = f"""Phân tích technical impact:
+    user = f"""Phân tích Technical Impact:
 
-Email:
-{body[:1500]}
+=== State (từ InvestigationState) ===
+business_domain:  {business_domain or 'chưa xác định'}
+affected_feature: {affected_feature or 'chưa xác định — KHÔNG suy diễn từ workflow_category'}
+workflow_category: {category}  ← chỉ để định tuyến, KHÔNG dùng làm tên module/tính năng
+known_components: {', '.join(known_components[:10]) or 'chưa xác định'}
+
+=== Email ===
+{body[:1200]}
 {fb_block}
-Source Code Context:
+=== Source Code Context (từ KB) ===
 {code_ctx[:2000]}
 
-Technical Context:
+=== Technical Context (từ KB) ===
 {tech_ctx[:800]}
 
-Files đã biết trong KB: {', '.join(known_files[:8]) or 'chưa xác định'}
-APIs đã biết trong KB:  {', '.join(known_apis[:5]) or 'chưa xác định'}
+Files đã xác nhận trong KB: {', '.join(known_files[:8]) or 'chưa xác định'}
+APIs đã xác nhận trong KB:  {', '.join(known_apis[:5]) or 'chưa xác định'}
 
 Trả về JSON:
 {{
-  "code_impact": {{
-    "affected_files":     ["<chỉ files có trong source_code_context>"],
-    "affected_functions": ["<chỉ functions có trong code context>"],
-    "change_complexity":  "<low|medium|high>",
-    "description":        "<mô tả>"
-  }},
-  "arch_impact": {{
+  "candidate_modules": ["<chỉ modules CÓ TRONG technical_context hoặc source_code_context>"],
+  "technical_findings": [
+    {{
+      "area":        "<tên file/function/API từ context — không tự đặt>",
+      "finding":     "<mô tả phát hiện>",
+      "severity":    "<low|medium|high|critical>",
+      "evidence":    "<trích dẫn từ context>"
+    }}
+  ],
+  "required_source_files": ["<files cần xem — chỉ từ source_code_context>"],
+  "architecture_impact": {{
     "components_affected": ["<component từ technical_context>"],
+    "change_complexity":   "<low|medium|high>",
     "description":         "<mô tả>"
   }},
-  "perf_impact":     {{"risk_level": "<none|low|medium|high>",          "description": "<>"}},
   "security_impact": {{"risk_level": "<none|low|medium|high|critical>", "description": "<>"}},
   "confidence": <0.0-1.0>
 }}"""
 
     raw    = _llm_invoke(llm, system, user)
     result = _parse_json(raw, {
-        "code_impact":     {"affected_files": [], "affected_functions": [], "change_complexity": "medium", "description": "Không xác định"},
-        "arch_impact":     {"components_affected": [], "description": "Không xác định"},
-        "perf_impact":     {"risk_level": "low",  "description": ""},
-        "security_impact": {"risk_level": "low",  "description": ""},
-        "confidence":      0.5,
+        "candidate_modules":    [],
+        "technical_findings":   [],
+        "required_source_files": [],
+        "architecture_impact":  {"components_affected": [], "change_complexity": "medium", "description": "Không xác định"},
+        "security_impact":      {"risk_level": "low", "description": ""},
+        "confidence":           0.5,
     })
 
     elapsed = time.perf_counter() - t0
-    n_files = len((result.get("code_impact") or {}).get("affected_files", []))
-    logs.append(f"[Technical_Analyst] affected_files={n_files} ({elapsed:.2f}s)")
+    n_modules = len(result.get("candidate_modules") or [])
+    logs.append(f"[Technical_Analyst] candidate_modules={n_modules} ({elapsed:.2f}s)")
 
     return {
         "technical_analyst_output": result,
@@ -1150,77 +1453,133 @@ def evidence_collector(state: InvestigationState) -> dict:
     Reads coordinator_context (for known_objects hint) — no self-retrieval.
     """
     t0   = time.perf_counter()
-    logs = _append_log(state, "[Evidence_Collector] Tổng hợp bằng chứng từ các analysts")
+    logs = _append_log(state, "[Evidence_Collector] Tổng hợp bằng chứng từ structured state")
 
     ctx      = state.get("coordinator_context") or {}
+    category = state.get("email_category", "")
+
+    # Read structured state fields — NO reading of analyst text blobs
+    business_domain   = state.get("business_domain", "")
+    affected_feature  = state.get("affected_feature")
+    known_components  = state.get("known_components") or ctx.get("known_objects", [])
+    candidate_modules = state.get("candidate_modules") or []
+    verified_facts    = state.get("verified_facts") or []
+
+    # Build a structured context summary for the LLM (typed data only, no paragraph text)
     biz_out  = state.get("business_analyst_output")  or {}
     sup_out  = state.get("support_analyst_output")   or {}
     tech_out = state.get("technical_analyst_output") or {}
 
-    analyst_data = "\n\n".join([
-        _analyst_summary(biz_out,  "Business_Analyst"),
-        _analyst_summary(sup_out,  "Support_Analyst"),
-        _analyst_summary(tech_out, "Technical_Analyst"),
-    ])
-    known_str = ", ".join(ctx.get("known_objects", [])[:15]) or "chưa xác định"
+    biz_risks     = biz_out.get("risks", [])
+    biz_recs      = biz_out.get("recommendations", [])
+    sup_issues    = sup_out.get("issues", [])
+    sup_workaround = sup_out.get("workaround", "")
+    tech_findings = tech_out.get("technical_findings", [])
+    tech_modules  = tech_out.get("candidate_modules", [])
+    arch_impact   = tech_out.get("architecture_impact", {})
+
+    import json as _json
+
+    structured_context = _json.dumps({
+        "business_domain":    business_domain,
+        "affected_feature":   affected_feature,
+        "known_components":   known_components[:10],
+        "candidate_modules":  (candidate_modules + tech_modules)[:10],
+        "biz_risks":          biz_risks[:5],
+        "biz_recommendations": biz_recs[:5],
+        "support_issues":     sup_issues[:5],
+        "workaround":         sup_workaround,
+        "technical_findings": tech_findings[:6],
+        "architecture_impact": arch_impact,
+        "verified_facts":     verified_facts[:5],
+    }, ensure_ascii=False, indent=2)
+
+    known_str = ", ".join(known_components[:15]) or "chưa xác định"
 
     llm = LLMRouter.get("expert")
 
     system = (
-        "Bạn là Evidence Collector. Tổng hợp bằng chứng TỪ ANALYST OUTPUT (không tự suy diễn). "
-        "Không đưa vào evidence những module không có trong known_objects. JSON only."
+        "Bạn là Evidence Collector cho hệ thống Gift-Shop POS. "
+        "Tổng hợp bằng chứng TỪ structured state (không tự suy diễn thêm thông tin). "
+        "\nQUY TẮC:\n"
+        "1. workflow_category là NHÃN ĐỊNH TUYẾN — KHÔNG dùng làm tên module hay nguồn bằng chứng.\n"
+        "2. Chỉ dùng components/modules CÓ TRONG known_components hoặc candidate_modules đã được xác nhận.\n"
+        "3. missing_evidence phải mô tả CỤ THỂ thông tin còn thiếu (không phải tên category). JSON only."
     )
-    user = f"""Tổng hợp bằng chứng:
+    user = f"""Tổng hợp bằng chứng từ Structured State:
 
-{analyst_data[:3000]}
+=== workflow_category: {category} ← chỉ để định tuyến ===
 
-Objects đã xác nhận trong KB: {known_str}
+=== Structured State ===
+{structured_context[:3500]}
+
+=== Known Components trong KB: {known_str} ===
 
 Trả về JSON:
 {{
-  "evidence_list": [
+  "verified": [
     {{
-      "id": "ev1",
-      "source":      "<Business_Analyst|Support_Analyst|Technical_Analyst>",
-      "description": "<mô tả cụ thể>",
+      "id":          "ev1",
+      "description": "<mô tả cụ thể dựa trên technical_findings hoặc biz_risks>",
+      "source":      "<business_analyst|support_analyst|technical_analyst>",
       "confidence":  <0.0-1.0>,
-      "type":        "<finding|risk|observation|data_point>",
-      "analyst":     "<tên analyst>"
+      "type":        "<finding|risk|observation|data_point>"
     }}
   ],
-  "evidence_confidence": <0.0-1.0>,
-  "evidence_summary":    "<tóm tắt>",
-  "gaps":                ["<thông tin còn thiếu>"]
-}}
-
-Yêu cầu: tối thiểu 3 evidence items từ analyst output thực tế."""
+  "weak": [
+    {{
+      "id":          "wev1",
+      "description": "<bằng chứng yếu hoặc chưa xác nhận>",
+      "source":      "<analyst>",
+      "confidence":  <0.0-0.5>
+    }}
+  ],
+  "missing_evidence": [
+    {{"description": "<thông tin cụ thể còn thiếu>", "source": "<module/area>"}}
+  ],
+  "overall_confidence": <0.0-1.0>
+}}"""
 
     raw    = _llm_invoke(llm, system, user)
     result = _parse_json(raw, {
-        "evidence_list": [{
-            "id": "ev1", "source": "fallback",
-            "description": "Không parse được evidence",
-            "confidence": 0.3, "type": "observation", "analyst": "unknown",
-        }],
-        "evidence_confidence": 0.3,
-        "evidence_summary":    "Tổng hợp thất bại",
-        "gaps":                ["Cần điều tra thêm"],
+        "verified":           [],
+        "weak":               [],
+        "missing_evidence":   [{"description": "Cần điều tra thêm", "source": "unknown"}],
+        "overall_confidence": 0.3,
     })
 
-    ev_list = result.get("evidence_list", [])
+    # Build backward-compat evidence_list from verified + weak
+    verified_ev = [dict(e, type=e.get("type", "finding")) for e in result.get("verified", [])]
+    weak_ev     = [dict(e, type=e.get("type", "observation"), confidence=e.get("confidence", 0.3))
+                   for e in result.get("weak", [])]
+    ev_list = verified_ev + weak_ev
+    overall_conf = float(result.get("overall_confidence", 0.5))
+
+    # Convert to structured Evidence list for state
+    structured_evidence = [
+        {"id": e.get("id", f"ev{i}"), "description": e.get("description", ""),
+         "source": e.get("source", ""), "confidence": float(e.get("confidence", 0.5)),
+         "type": "verified" if e in verified_ev else "weak"}
+        for i, e in enumerate(ev_list, 1)
+    ]
+
     elapsed = time.perf_counter() - t0
-    logs.append(f"[Evidence_Collector] count={len(ev_list)} ({elapsed:.2f}s)")
+    logs.append(f"[Evidence_Collector] verified={len(verified_ev)} weak={len(weak_ev)} ({elapsed:.2f}s)")
 
     return {
+        "evidence_collector_output": result,
+        # Structured state fields
+        "evidence":          structured_evidence,
+        "missing_evidence":  result.get("missing_evidence", []),
+        # Backward-compat fields
         "evidence_list":       ev_list,
         "evidence_count":      len(ev_list),
-        "evidence_confidence": float(result.get("evidence_confidence", 0.5)),
+        "evidence_confidence": overall_conf,
         "investigation_logs":  logs,
         "execution_times":     _update_times(state, "Evidence_Collector", elapsed),
         "metadata": {
             **(state.get("metadata") or {}),
-            "evidence_gaps":    result.get("gaps", []),
-            "evidence_summary": result.get("evidence_summary", ""),
+            "evidence_summary": f"verified={len(verified_ev)}, weak={len(weak_ev)}",
         },
     }
 
@@ -1236,54 +1595,77 @@ def root_cause_analyzer(state: InvestigationState) -> dict:
     Kết quả là unverified candidates — coordinator_validate sẽ xác minh và thăng cấp.
     """
     t0   = time.perf_counter()
-    logs = _append_log(state, "[Root_Cause_Analyzer] Sinh candidate root causes")
+    logs = _append_log(state, "[Root_Cause_Analyzer] Sinh candidate root causes từ structured evidence")
 
     ctx      = state.get("coordinator_context") or {}
-    ev_list  = state.get("evidence_list")  or []
-    biz_out  = state.get("business_analyst_output")  or {}
-    tech_out = state.get("technical_analyst_output") or {}
+    category = state.get("email_category", "")
     feedback = state.get("coordinator_feedback", "")
+    fb_block = f"\nCoordinator feedback:\n{feedback}\n" if feedback else ""
+
+    # Read structured state fields — NOT biz_out/tech_out text blobs
+    business_domain   = state.get("business_domain", "")
+    affected_feature  = state.get("affected_feature")
+    known_components  = state.get("known_components") or ctx.get("known_objects", [])
+    candidate_modules = state.get("candidate_modules") or []
+
+    # Read structured evidence list (set by evidence_collector via coordinator merge)
+    evidence = state.get("evidence") or []
+    # Fallback to backward-compat evidence_list if structured evidence not yet populated
+    if not evidence:
+        evidence = [
+            {"id": e.get("id", f"ev{i}"), "description": e.get("description", ""),
+             "source": e.get("source", ""), "confidence": e.get("confidence", 0.5), "type": "finding"}
+            for i, e in enumerate(state.get("evidence_list") or [], 1)
+        ]
+
+    tech_out     = state.get("technical_analyst_output") or {}
+    security_lvl = (tech_out.get("security_impact") or {}).get("risk_level", "N/A")
 
     ev_text = "\n".join(
-        f"- [{e.get('id','?')}] {e.get('description','')} (conf={e.get('confidence',0):.1f})"
-        for e in ev_list[:10]
+        f"- [{e.get('id','?')}] {e.get('description','')} "
+        f"[source={e.get('source','')} conf={float(e.get('confidence',0)):.1f}]"
+        for e in evidence[:10]
     )
-    known_str = ", ".join(ctx.get("known_objects", [])[:20]) or "chưa xác định"
-    fb_block  = f"\nCoordinator feedback:\n{feedback}\n" if feedback else ""
+    known_str    = ", ".join(known_components[:20]) or "chưa xác định"
+    modules_str  = ", ".join(candidate_modules[:10]) or "chưa xác định"
 
     llm = LLMRouter.get("expert")
 
     system = (
-        "Bạn là Root Cause Analyzer. Sinh CANDIDATE root causes từ bằng chứng. "
-        "ĐÂY LÀ CANDIDATES — chưa được xác minh. "
-        "Chỉ đề cập modules/files/functions CÓ TRONG known_objects hoặc bằng chứng. "
-        "Nếu không xác định được → ghi 'Chưa xác định được' — KHÔNG bịa đặt. JSON only."
+        "Bạn là Root Cause Analyzer cho hệ thống Gift-Shop POS. "
+        "Sinh CANDIDATE root causes từ structured evidence (không tự suy diễn thêm). "
+        "\nQUY TẮC:\n"
+        "1. workflow_category là NHÃN ĐỊNH TUYẾN — KHÔNG dùng làm tên nguyên nhân hay module.\n"
+        "2. Chỉ dùng modules/components CÓ TRONG known_components hoặc candidate_modules.\n"
+        "3. Kết quả là CANDIDATES — chưa được xác minh. JSON only."
     )
-    user = f"""Tổng hợp candidate root causes (chưa được xác minh):
+    user = f"""Sinh candidate root causes từ Structured Evidence:
 {fb_block}
-Bằng chứng:
-{ev_text}
+=== workflow_category: {category} ← chỉ để định tuyến ===
+business_domain:   {business_domain or 'chưa xác định'}
+affected_feature:  {affected_feature or 'chưa xác định'}
+known_components:  {known_str}
+candidate_modules: {modules_str}
+security_risk:     {security_lvl}
 
-Business impact: {biz_out.get('business_impact_summary', 'N/A')}
-Security risk:   {(tech_out.get('security_impact') or {}).get('risk_level', 'N/A')}
-
-Objects đã xác nhận trong KB: {known_str}
+=== Structured Evidence ===
+{ev_text or 'Chưa có bằng chứng'}
 
 Trả về JSON:
 {{
   "candidate_root_causes": [
     {{
       "id":                  "rc1",
-      "cause":               "<nguyên nhân — chỉ dùng object đã xác nhận>",
+      "cause":               "<nguyên nhân — chỉ dùng component/module đã xác nhận>",
       "confidence":          <0.0-1.0>,
-      "supporting_evidence": ["ev1"],
+      "supporting_evidence": ["<evidence id>"],
       "fix_suggestion":      "<đề xuất — chỉ dùng module/file đã xác nhận hoặc 'Chưa xác định'>",
       "priority":            "<immediate|high|medium|low>",
       "category":            "<code_bug|design_flaw|configuration|external|process>"
     }}
   ],
   "overall_confidence": <0.0-1.0>,
-  "affected_modules":   ["<chỉ modules trong known_objects>"],
+  "affected_modules":   ["<chỉ modules trong known_components hoặc candidate_modules>"],
   "impact_analysis": {{
     "user_impact":      "<>",
     "business_impact":  "<>",
@@ -1312,7 +1694,10 @@ Trả về JSON:
     logs.append(f"[Root_Cause_Analyzer] candidates={len(candidates)} ({elapsed:.2f}s)")
 
     return {
-        "candidate_root_causes":  candidates,
+        "root_cause_analyzer_output": result,
+        # Structured state fields
+        "candidate_root_causes": candidates,
+        # Backward-compat fields
         "root_cause_confidence":  float(result.get("overall_confidence", 0.5)),
         "affected_modules":       result.get("affected_modules", []),
         "impact_analysis":        result.get("impact_analysis", {}),
@@ -1404,11 +1789,27 @@ Giảm điểm chỉ khi: thiếu section bắt buộc | văn phong không chuy�
     elapsed = time.perf_counter() - t0
     logs.append(f"[Global_Reviewer] score={score} ({elapsed:.2f}s)")
 
+    review_result = {
+        "score":                 score,
+        "hallucinations":        [],   # scoring-only reviewer never detects hallucinations
+        "missing":               [],
+        "conflicts":             [],
+        "review_notes":          str(result.get("review_notes", "")),
+        "completeness_score":    result.get("completeness_score"),
+        "writing_quality_score": result.get("writing_quality_score"),
+        "consistency_score":     result.get("consistency_score"),
+    }
+
     return {
-        "review_score":       score,
-        "review_notes":       str(result.get("review_notes", "")),
-        "investigation_logs": logs,
-        "execution_times":    _update_times(state, "Global_Reviewer", elapsed),
+        "global_reviewer_output": review_result,
+        # Structured state fields
+        "review_score":          score,
+        "review_notes":          review_result["review_notes"],
+        "review_hallucinations": [],
+        "review_missing":        [],
+        "review_conflicts":      [],
+        "investigation_logs":    logs,
+        "execution_times":       _update_times(state, "Global_Reviewer", elapsed),
         "metadata": {
             **(state.get("metadata") or {}),
             "review_score":      score,
@@ -1434,18 +1835,33 @@ def reporter(state: InvestigationState) -> dict:
 
     inv_id       = state.get("investigation_id", "?")
     category     = state.get("email_category", "?")
-    verified_rcs = state.get("verified_root_causes") or []
-    candidates   = state.get("candidate_root_causes") or []
-    ev_list      = state.get("evidence_list")         or []
-    impact       = state.get("impact_analysis")        or {}
-    affected     = state.get("affected_modules")       or []
-    rc_conf      = state.get("root_cause_confidence",  0.0)
-    biz_out      = state.get("business_analyst_output")  or {}
-    sup_out      = state.get("support_analyst_output")   or {}
-    tech_out     = state.get("technical_analyst_output") or {}
-    score        = state.get("review_score", 0)
-    val_log      = state.get("coordinator_validation_log") or []
-    unknown_objs = state.get("unknown_objects") or []
+    # Structured state fields (Single Source of Truth)
+    business_domain   = state.get("business_domain", "")
+    affected_feature  = state.get("affected_feature")
+    verified_rcs      = state.get("verified_root_causes") or []
+    candidates        = state.get("candidate_root_causes") or []
+    evidence          = state.get("evidence") or []
+    missing_evidence  = state.get("missing_evidence") or []
+    questions_to_human = state.get("questions_to_human") or []
+    recommendations   = state.get("recommendations") or []
+    confidence        = state.get("confidence") or {}
+    unknown_components = state.get("unknown_components") or state.get("unknown_objects") or []
+    affected          = state.get("affected_modules") or []
+
+    # Backward-compat fallback for evidence
+    ev_list = evidence if evidence else (state.get("evidence_list") or [])
+    impact  = state.get("impact_analysis") or {}
+    rc_conf = state.get("root_cause_confidence", confidence.get("overall", 0.0))
+    score   = state.get("review_score", 0)
+    val_log = state.get("coordinator_validation_log") or []
+
+    # Support data from structured state where possible
+    sup_out    = state.get("support_analyst_output") or {}
+    tech_out   = state.get("technical_analyst_output") or {}
+    user_issue = sup_out.get("issue_description", "N/A")
+    severity   = sup_out.get("severity", "medium")
+    workaround = sup_out.get("workaround")
+    sec_risk   = (tech_out.get("security_impact") or {}).get("risk_level", "N/A")
 
     rc_text = "\n".join(
         f"**[{r.get('id','?')}]** {r.get('cause','')}\n"
@@ -1460,19 +1876,21 @@ def reporter(state: InvestigationState) -> dict:
         for e in ev_list[:12]
     )
 
-    biz_recs   = biz_out.get("recommendations", [])
-    sec_risk   = (tech_out.get("security_impact") or {}).get("risk_level", "N/A")
-    perf_risk  = (tech_out.get("perf_impact")     or {}).get("risk_level", "N/A")
-    user_issue = sup_out.get("issue_description", "N/A")
-    severity   = sup_out.get("severity", "medium")
-    workaround = sup_out.get("workaround")
+    recs_text = "\n".join(
+        f"- [{r.get('priority','?')}] {r.get('action','')} — {r.get('rationale','')}"
+        for r in recommendations[:8]
+    )
 
-    # Note unknown objects in report for transparency
+    questions_text = "\n".join(
+        f"- [{q.get('urgency','?')}] {q.get('question','')}"
+        for q in questions_to_human[:5]
+    )
+
     unknown_note = ""
-    if unknown_objs:
+    if unknown_components:
         unknown_note = (
             f"\n\n**⚠ Thực thể chưa xác minh được từ KB:** "
-            f"{', '.join(unknown_objs[:8])}"
+            f"{', '.join(unknown_components[:8])}"
         )
 
     llm = LLMRouter.get("expert")
@@ -1480,12 +1898,14 @@ def reporter(state: InvestigationState) -> dict:
     system = (
         "Bạn là Technical Reporter cho hệ thống Gift-Shop AI. "
         "Sinh báo cáo điều tra chính xác, súc tích, không bịa đặt. "
-        "Dựa chặt vào dữ liệu được cung cấp. JSON only."
+        "Dựa chặt vào dữ liệu structured state được cung cấp. JSON only."
     )
     user = f"""Sinh báo cáo điều tra hoàn chỉnh:
 
 THÔNG TIN ĐIỀU TRA:
-- ID: {inv_id} | Category: {category}
+- ID: {inv_id}
+- business_domain: {business_domain or 'chưa xác định'}
+- affected_feature: {affected_feature or 'chưa xác định'}
 - Review Score: {score}/100 | RC Confidence: {rc_conf:.0%}
 - Severity: {severity} | Affected modules: {', '.join(affected[:10]) or 'N/A'}
 - Validation iterations: {len(val_log)}
@@ -1493,14 +1913,18 @@ THÔNG TIN ĐIỀU TRA:
 VERIFIED ROOT CAUSES:
 {rc_text}
 
-EVIDENCE:
+EVIDENCE ({len(ev_list)} items):
 {ev_text}
 
-CANDIDATE ROOT CAUSES (chưa xác minh, tham khảo thêm): {len(candidates)} items
+CANDIDATE ROOT CAUSES (chưa xác minh): {len(candidates)} items
+MISSING EVIDENCE: {'; '.join(e.get('description','') for e in missing_evidence[:3])}
 USER ISSUE: {user_issue}
 WORKAROUND: {workaround or 'Không có'}
-SECURITY RISK: {sec_risk} | PERFORMANCE RISK: {perf_risk}
-BUSINESS RECOMMENDATIONS: {'; '.join(biz_recs[:5])}
+SECURITY RISK: {sec_risk}
+RECOMMENDATIONS:
+{recs_text or 'Xem section 6'}
+QUESTIONS TO HUMAN:
+{questions_text or 'Không có'}
 {unknown_note}
 
 Trả về JSON:
