@@ -26,35 +26,14 @@ async def health():
     - LangSmith tracing
     - Workspace manager (file watcher)
     """
-    from llm_router import LLMRouter
+    from core.ai_gateway import get_ai_gateway
 
-    # ── LLM check ──────────────────────────────────────────────────────────────
-    llm_status  = "unknown"
-    llm_config  = {}
-    try:
-        llm_config  = LLMRouter.get_active_config()
-        # Thử tạo LLM object (không invoke)
-        LLMRouter.get("intake")
-        llm_status = "connected"
-    except Exception as exc:
-        llm_status = f"error: {str(exc)[:80]}"
-
-    # ── ChromaDB check ─────────────────────────────────────────────────────────
-    chroma_status = "unknown"
-    chroma_info   = {}
-    try:
-        from vector_store import LocalKnowledgeBase
-        base_url = (
-            os.getenv("OLLAMA_API_BASE")
-            or os.getenv("OLLAMA_BASE_URL")
-            or "http://localhost:11434"
-        )
-        kb = LocalKnowledgeBase(embedding_model="bge-m3", ollama_base_url=base_url)
-        collections = kb.list_collections() if hasattr(kb, "list_collections") else []
-        chroma_status = "connected"
-        chroma_info   = {"collections": collections}
-    except Exception as exc:
-        chroma_status = f"error: {str(exc)[:80]}"
+    # ── LLM + KB check via AIGateway ──────────────────────────────────────────
+    gw_health   = get_ai_gateway().health()
+    llm_config  = get_ai_gateway().get_active_config()
+    llm_status  = "connected" if gw_health["llm"]["status"] == "ok" else gw_health["llm"].get("error", "error")
+    chroma_status = "connected" if gw_health["kb"]["status"] == "ok" else gw_health["kb"].get("error", "error")
+    chroma_info   = {"total_vectors": gw_health["kb"].get("total_vectors", 0)}
 
     # ── LangSmith check ────────────────────────────────────────────────────────
     langsmith_status = "disabled"

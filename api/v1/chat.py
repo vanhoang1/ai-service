@@ -52,7 +52,7 @@ async def chat(req: ChatRequest):
             return
 
         from orchestrator import orchestrator_graph
-        from llm_router import LLMRouter
+        from core.ai_gateway import get_ai_gateway as _get_gateway
         from semantic_cache import get_semantic_cache
         from observability import get_tracer, set_current_trace
 
@@ -101,7 +101,7 @@ async def chat(req: ChatRequest):
             logger.warning("Trace start error: %s", exc)
 
         try:
-            intake_model = LLMRouter.get_active_config().get("intake", {}).get("model", "")
+            intake_model = _get_gateway().get_active_config().get("intake", {}).get("model", "")
             yield f"data: {json.dumps({'type': 'status', 'text': f'Đang phân tích với {intake_model}...'})}\n\n"
 
             state_input = {

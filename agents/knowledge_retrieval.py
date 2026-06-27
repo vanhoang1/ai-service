@@ -41,9 +41,13 @@ logger = logging.getLogger("knowledge_retrieval")
 # CONSTANTS
 # =============================================================================
 
-_COLLECTIONS = ("business_collection", "technical_collection", "source_code_collection")
+# Phase 6/10: derive investigation collections from registry (no hard-coding).
+from kb_collection_registry import investigation_collection_names as _inv_col_names
 
-# Per-category: which collections to prioritise (order matters for context ordering)
+_COLLECTIONS = tuple(_inv_col_names())
+
+# Per-category: which investigation collections to prioritise (order matters).
+# prompt_collection is intentionally absent — it is NOT an investigation target.
 _CATEGORY_COLLECTIONS: dict[str, list[str]] = {
     "bug_report":            ["technical_collection", "source_code_collection", "business_collection"],
     "feature_request":       ["business_collection",  "technical_collection",   "source_code_collection"],
@@ -52,6 +56,20 @@ _CATEGORY_COLLECTIONS: dict[str, list[str]] = {
     "investigation_request": ["technical_collection", "source_code_collection", "business_collection"],
     "general_question":      ["business_collection",  "technical_collection"],
 }
+
+# Runtime assertion: every listed collection must be a registered investigation target.
+def _assert_category_collections() -> None:
+    inv = set(_inv_col_names())
+    for cat, cols in _CATEGORY_COLLECTIONS.items():
+        for col in cols:
+            if col not in inv:
+                raise ValueError(
+                    f"_CATEGORY_COLLECTIONS[{cat!r}] lists '{col}' which is NOT "
+                    f"an investigation target in kb_collection_registry. "
+                    f"Remove it or set is_investigation_target=True in the registry."
+                )
+
+_assert_category_collections()
 
 # Suffix patterns recognised by Module Resolver and Repository Summary
 _MODULE_SUFFIXES = (
@@ -94,14 +112,13 @@ def invalidate_cache(inv_id: str) -> None:
 # =============================================================================
 
 def _kb_search_raw(query: str, collection: str, n: int) -> tuple[list[dict], float]:
-    """Query one KB collection. Returns (results, elapsed_ms)."""
+    """Query one KB collection via AIGateway. Returns (results, elapsed_ms)."""
     t0 = time.perf_counter()
     try:
-        from kb_registry import get_kb_instance  # noqa: PLC0415
-        kb = get_kb_instance()
-        results = kb.search(query, collection_name=collection, n_results=n)
+        from core.ai_gateway import get_ai_gateway
+        results    = get_ai_gateway().retrieve(query, collection, top_k=n)
         elapsed_ms = (time.perf_counter() - t0) * 1000
-        return (results if isinstance(results, list) else []), round(elapsed_ms, 1)
+        return results, round(elapsed_ms, 1)
     except Exception as exc:
         logger.warning("KB search error (%s): %s", collection, exc)
         elapsed_ms = (time.perf_counter() - t0) * 1000
@@ -248,7 +265,7 @@ def _search_prev_investigations(
     query = f"{category} {email_snippet[:200]}"
     results: list[dict[str, Any]] = []
 
-    for col in ("business_collection", "technical_collection"):
+    for col in _inv_col_names()[:2]:   # top-2 investigation collections (business + technical)
         chunks, _ = _kb_search_raw(query, col, n=4)
         for r in chunks:
             text = r.get("content", r.get("page_content", ""))

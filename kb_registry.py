@@ -236,11 +236,15 @@ class KBRegistry:
                 # Step 8: Rotate archives
                 self._rotate_archives(archive_root)
 
+                # Step 9: Post-rebuild content validation (Phase 8 — non-blocking)
+                content_warnings = self._validate_collection_content()
+
                 return {
-                    "success":        True,
-                    "total_vectors":  post["total_vectors"],
-                    "collections":    post["collections"],
-                    "archive":        str(archive_dest) if archived else None,
+                    "success":           True,
+                    "total_vectors":     post["total_vectors"],
+                    "collections":       post["collections"],
+                    "archive":           str(archive_dest) if archived else None,
+                    "content_warnings":  content_warnings,
                 }
 
             except Exception as exc:
@@ -382,11 +386,9 @@ class KBRegistry:
                 "error": f"{label} path does not exist: {path}",
             }
 
-        col_names = (
-            "business_collection",
-            "technical_collection",
-            "source_code_collection",
-        )
+        # Phase 10: derive collection names from registry (no hard-coding needed)
+        from kb_collection_registry import all_collection_names
+        col_names = all_collection_names()
         collections: dict[str, int] = {}
 
         for col in col_names:
@@ -426,6 +428,48 @@ class KBRegistry:
             "total_vectors": total,
             "collections":   collections,
         }
+
+    def _validate_collection_content(self) -> list[str]:
+        """
+        Phase 8: post-rebuild content validation.
+
+        Samples the top-N chunks from each collection and checks that
+        none of the forbidden_content_terms from its CollectionSpec appear
+        in the chunk text. Returns a list of warning strings (empty = clean).
+        Non-blocking — never raises, never prevents KB from going live.
+        """
+        warnings: list[str] = []
+        try:
+            from kb_collection_registry import REGISTRY
+            inst = self._instance
+            if inst is None:
+                return []
+            for col_name, spec in REGISTRY.items():
+                if not spec.forbidden_content_terms:
+                    continue
+                try:
+                    store     = inst._resolve_store(col_name)
+                    chroma_c  = store._collection
+                    sample    = chroma_c.get(limit=200, include=["documents"]) or {}
+                    docs      = sample.get("documents") or []
+                    for doc in docs:
+                        doc_lower = (doc or "").lower()
+                        for term in spec.forbidden_content_terms:
+                            if term.lower() in doc_lower:
+                                msg = (
+                                    f"[CONTENT VALIDATION] '{col_name}' contains "
+                                    f"forbidden term '{term}' — possible collection pollution."
+                                )
+                                warnings.append(msg)
+                                logger.warning(msg)
+                                break   # one warning per doc is enough
+                except Exception as e:
+                    logger.debug("Content validation skipped for %s: %s", col_name, e)
+        except Exception as exc:
+            logger.warning("_validate_collection_content failed (non-fatal): %s", exc)
+        if not warnings:
+            logger.info("KBRegistry: content validation passed — no forbidden terms found")
+        return warnings
 
     def validate_startup(self) -> list[str]:
         """

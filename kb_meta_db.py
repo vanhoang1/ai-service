@@ -6,10 +6,26 @@ Tracks every document uploaded via the /kb API:
   - audit_log: every upload / delete / reindex / reset operation
 
 SQLite WAL mode ensures concurrent reads during indexing writes.
+
+Lifecycle contract
+------------------
+Importing this module has ZERO side effects.  No database connection is made,
+no directory is created, and no environment variable is read at import time.
+
+init_db() must be called ONCE during application startup (inside app.py
+lifespan), before any endpoint handler accesses the metadata DB.  The function
+validates the configured path, creates the parent directory if needed, and
+creates the schema.  Any failure raises immediately so the process does not
+start in a broken state.
+
+Path resolution
+---------------
+ALL path lookups are delegated to kb_config (the single source of truth).
+This module never calls os.getenv() directly.
 """
 from __future__ import annotations
 
-import os
+import logging
 import sqlite3
 import threading
 import time
@@ -17,10 +33,24 @@ import uuid
 from pathlib import Path
 from typing import Optional
 
-# ── Constants — readable from env so paths can be changed without code edits ──
+# ── Single source of truth for paths — never call os.getenv() here ───────────
+from kb_config import get_meta_db_path, get_uploads_dir as _cfg_get_uploads_dir
 
-DB_PATH     = Path(os.getenv("KB_META_DB_PATH", str(Path(__file__).parent / "kb_meta.db"))).resolve()
-UPLOADS_DIR = Path(os.getenv("KB_UPLOADS_DIR",  str(Path(__file__).parent / "knowledge" / "uploads"))).resolve()
+logger = logging.getLogger("kb_meta_db")
+
+# ── Runtime path accessors (resolved fresh on every call) ─────────────────────
+
+def get_db_path() -> Path:
+    """Return the resolved metadata database path — evaluated fresh on every call."""
+    return get_meta_db_path()
+
+
+def get_uploads_dir() -> Path:
+    """Return the resolved uploads directory path — evaluated fresh on every call."""
+    return _cfg_get_uploads_dir()
+
+
+# ── Priority weight table ─────────────────────────────────────────────────────
 
 PRIORITY_WEIGHTS: dict[str, float] = {
     "CRITICAL": 2.0,
@@ -61,16 +91,87 @@ _db_lock = threading.Lock()
 
 
 def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(str(DB_PATH), check_same_thread=False, timeout=30)
+    conn = sqlite3.connect(str(get_db_path()), check_same_thread=False, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
 
+def _validate_db_path(path: Path) -> None:
+    """
+    Raise ValueError with a descriptive message if *path* cannot be used as a
+    SQLite database file.
+
+    Catches the most common misconfiguration:
+      - KB_META_DB_PATH="" or "." or "/" (resolves to a directory)
+      - KB_META_DB_PATH points to an existing directory
+      - path has no filename component
+    """
+    raw = str(path)
+
+    # Empty string or bare separator resolves to CWD / root — both are directories
+    if not raw or raw in (".", "/", "\\"):
+        raise ValueError(
+            f"KB_META_DB_PATH resolved to an invalid value: {raw!r}. "
+            "Set KB_META_DB_PATH to a file path (e.g. ./kb_meta.db) or leave it "
+            "unset to use the default location."
+        )
+
+    # Path has no filename part (e.g. "d:\\some\\dir\\")
+    if not path.name:
+        raise ValueError(
+            f"KB_META_DB_PATH has no filename component: {path}. "
+            "Specify a full file path including the filename (e.g. d:\\data\\kb_meta.db)."
+        )
+
+    # Path already exists as a directory — SQLite cannot open a directory
+    if path.is_dir():
+        raise ValueError(
+            f"KB_META_DB_PATH resolves to a directory: {path}. "
+            "It must point to a .db file, not a directory. "
+            "Check that KB_META_DB_PATH is not empty in your .env file."
+        )
+
+
 def init_db() -> None:
-    """Create tables and indexes if they don't exist."""
-    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    """
+    Initialize the metadata database.
+
+    Must be called ONCE during application startup (app.py lifespan),
+    before any endpoint handler accesses the metadata DB.
+
+    Sequence:
+      1. Resolve path from kb_config (never frozen at import time).
+      2. Validate the resolved path — reject empty, dot, root, or directory values.
+      3. Create the parent directory if it does not exist.
+      4. Open SQLite connection and create tables/indexes (idempotent).
+      5. Create the uploads directory.
+
+    Raises:
+        ValueError       — configured path is invalid (directory, empty, etc.)
+        OSError          — parent directory cannot be created
+        sqlite3.Error    — SQLite cannot open or initialize the database
+    """
+    db_path     = get_db_path()
+    uploads_dir = get_uploads_dir()
+
+    logger.info("KB metadata DB — configured path : %s", db_path)
+    logger.info("KB metadata DB — parent directory: %s", db_path.parent)
+    logger.info("KB uploads dir — path            : %s", uploads_dir)
+
+    # Phase 7: reject invalid path values before touching the filesystem
+    _validate_db_path(db_path)
+
+    # Phase 5: create parent directory if missing
+    try:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise OSError(
+            f"Cannot create metadata DB directory {db_path.parent}: {exc}"
+        ) from exc
+
+    # Phase 6: fail fast — any SQLite failure propagates immediately
     with _db_lock, _connect() as conn:
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS documents (
@@ -104,6 +205,14 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_doc_uploaded  ON documents  (uploaded_at DESC);
             CREATE INDEX IF NOT EXISTS idx_audit_ts      ON audit_log  (timestamp DESC);
         """)
+
+    # Create uploads directory after DB is confirmed healthy
+    try:
+        uploads_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        logger.warning("Could not create uploads directory %s: %s", uploads_dir, exc)
+
+    logger.info("KB metadata DB initialized at %s", db_path)
 
 
 # ── Document CRUD ─────────────────────────────────────────────────────────────
@@ -227,7 +336,3 @@ def list_audit_log(limit: int = 100) -> list[dict]:
             "SELECT * FROM audit_log ORDER BY timestamp DESC LIMIT ?", (limit,)
         ).fetchall()
     return [dict(r) for r in rows]
-
-
-# ── Init on import ────────────────────────────────────────────────────────────
-init_db()

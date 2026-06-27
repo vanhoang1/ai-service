@@ -30,7 +30,6 @@ Output JSON:
 """
 
 import logging
-import os
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
@@ -77,39 +76,23 @@ async def rag_search(req: RAGSearchRequest):
 
     top_k = max(1, min(req.top_k, 20))
 
-    from vector_store import LocalKnowledgeBase, BUSINESS_COLLECTION, CODE_COLLECTION
-
-    base_url = (
-        os.getenv("OLLAMA_API_BASE")
-        or os.getenv("OLLAMA_BASE_URL")
-        or "http://localhost:11434"
-    )
-    embedding_model = os.getenv("LLM_EMBEDDING_MODEL", "bge-m3")
-
-    try:
-        kb = LocalKnowledgeBase(
-            embedding_model=embedding_model,
-            ollama_base_url=base_url,
-        )
-    except Exception as exc:
-        logger.error("LocalKnowledgeBase init failed: %s", exc)
-        raise HTTPException(status_code=503, detail=f"ChromaDB không khả dụng: {exc}")
+    from core.ai_gateway import get_ai_gateway as _get_gw
 
     results: list[dict] = []
 
     if collection in ("business_collection", "all"):
         try:
-            hits = kb.query_knowledge(BUSINESS_COLLECTION, query, top_k=top_k)
+            hits = _get_gw().retrieve(query, "business_collection", top_k=top_k)
             for hit in hits:
-                results.append({"collection": BUSINESS_COLLECTION, **hit})
+                results.append({"collection": "business_collection", **hit})
         except Exception as exc:
             logger.warning("business_collection query error: %s", exc)
 
     if collection in ("source_code_collection", "all"):
         try:
-            hits = kb.query_knowledge(CODE_COLLECTION, query, top_k=top_k)
+            hits = _get_gw().retrieve(query, "source_code_collection", top_k=top_k)
             for hit in hits:
-                results.append({"collection": CODE_COLLECTION, **hit})
+                results.append({"collection": "source_code_collection", **hit})
         except Exception as exc:
             logger.warning("source_code_collection query error: %s", exc)
 

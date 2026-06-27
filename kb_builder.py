@@ -893,7 +893,7 @@ class KBBuilder:
                 markdown = gen.generate_flow_doc(path, content)
             doc_subdir    = "workflows"
             document_type = "workflow"
-            collection    = "business_collection"
+            collection    = "prompt_collection"
 
         elif ftype == "route" and GEN_API_CATALOG:
             api_doc    = gen.generate_api_doc(path, content)
@@ -948,8 +948,9 @@ class KBBuilder:
     # ── Helpers ──────────────────────────────────────────────────────────────
 
     def _ensure_knowledge_dirs(self) -> None:
-        for d in ("business", "technical", "api", "database",
-                  "workflows", "architecture", "generated", "cache"):
+        from kb_collection_registry import SUBDIR_TO_COLLECTION as _smap
+        dirs = set(_smap.keys()) | {"architecture", "generated", "cache"}
+        for d in sorted(dirs):
             (DOCUMENT_ROOT / d).mkdir(parents=True, exist_ok=True)
 
     def _write_flag(self, result: dict) -> None:

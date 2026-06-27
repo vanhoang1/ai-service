@@ -123,7 +123,7 @@ def _render_overview() -> None:
         c1.metric("📄 Documents",   logical.get("documents", status.get("documents", 0)))
         c2.metric("🧩 Chunks",      f'{logical.get("chunks", status.get("chunks", 0)):,}')
         c3.metric("🔢 Vectors",     f'{logical.get("vectors", status.get("vectors", 0)):,}')
-        c4.metric("🗂 Collections", logical.get("collections", 3))
+        c4.metric("🗂 Collections", logical.get("collections", status.get("collections", 4)))
 
         # ── Row 2: Physical Storage ───────────────────────────────────────────
         physical = status.get("physical") or {}
@@ -174,12 +174,50 @@ def _render_overview() -> None:
                 )
 
         st.markdown("---")
+
+        # ── Collection Cards (Phase 5) ─────────────────────────────────────────
+        st.markdown(
+            '<div style="color:#64748b;font-size:10px;font-family:monospace;'
+            'text-transform:uppercase;letter-spacing:.08em;margin-bottom:8px">'
+            'Collections</div>',
+            unsafe_allow_html=True,
+        )
+        collections_detail = status.get("collections_detail") or []
+        if collections_detail:
+            cc = st.columns(len(collections_detail))
+            for i, col_info in enumerate(collections_detail):
+                color        = col_info.get("display_color", "#60a5fa")
+                display_name = col_info.get("display_name", col_info.get("name", "?"))
+                description  = col_info.get("description", "")
+                vectors      = col_info.get("vectors", 0)
+                is_inv       = col_info.get("is_investigation_target", False)
+                inv_label    = "Investigation" if is_inv else "Isolated"
+                inv_color    = "#22c55e" if is_inv else "#a855f7"
+                cc[i].markdown(
+                    f'<div style="background:{color}0d;border:1px solid {color}44;'
+                    f'border-left:4px solid {color};border-radius:8px;padding:10px 14px;height:100%">'
+                    f'<div style="color:{color};font-size:11px;font-family:monospace;'
+                    f'font-weight:700;margin-bottom:4px">{display_name}</div>'
+                    f'<div style="color:#94a3b8;font-size:10px;margin-bottom:6px">{description}</div>'
+                    f'<div style="color:#e2e8f0;font-size:18px;font-weight:700">{vectors:,}</div>'
+                    f'<div style="color:#64748b;font-size:9px;margin-bottom:6px">vectors</div>'
+                    f'<div style="background:{inv_color}22;color:{inv_color};'
+                    f'border:1px solid {inv_color}44;border-radius:10px;'
+                    f'padding:1px 7px;font-size:9px;font-weight:700;display:inline-block">'
+                    f'{inv_label}</div>'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
+        else:
+            # Fallback: plain list when collections_detail not available
+            by_col = (status.get("collections") or {})
+            for col_name, count in by_col.items():
+                if col_name not in ("total",):
+                    st.markdown(f"- `{col_name}`: **{count:,}** vectors")
+
+        st.markdown('<div style="margin-top:12px"></div>', unsafe_allow_html=True)
+
         col_l, col_r = st.columns(2)
-        with col_l:
-            st.markdown("**Collections**")
-            for name, count in (status.get("collections") or {}).items():
-                if name != "total":
-                    st.markdown(f"- `{name}`: **{count:,}** vectors")
         with col_r:
             ds = status.get("doc_status") or {}
             st.markdown("**Document status**")
@@ -453,7 +491,7 @@ def _render_search() -> None:
         query      = st.text_input("Query", placeholder="How does the POS order creation work?")
         col1, col2, col3 = st.columns(3)
         top_k      = col1.slider("Top K", 1, 20, 5)
-        collection = col2.selectbox("Collection", ["business", "source_code", "technical"])
+        collection = col2.selectbox("Collection", ["business", "source_code", "technical", "prompt"])
         search_btn = col3.form_submit_button("🔍 Search", type="primary", use_container_width=True)
 
     if search_btn:
@@ -642,20 +680,47 @@ def _render_health() -> None:
 
     st.markdown("---")
 
-    # ── Collections + Embedding Model ─────────────────────────────────────────
-    col_l, col_r = st.columns(2)
-    with col_l:
-        st.markdown("**ChromaDB Collections**")
+    # ── Collections (Phase 5: individual cards) ───────────────────────────────
+    st.markdown("**ChromaDB Collections**")
+    status_for_health = st.session_state.get("kb_status_cache") or get_status()
+    if not status_for_health.get("_error"):
+        st.session_state["kb_status_cache"] = status_for_health
+    col_detail = status_for_health.get("collections_detail") or []
+    if col_detail:
+        hcc = st.columns(len(col_detail))
+        for i, col_info in enumerate(col_detail):
+            color        = col_info.get("display_color", "#60a5fa")
+            display_name = col_info.get("display_name", col_info.get("name", "?"))
+            vectors      = col_info.get("vectors", 0)
+            is_inv       = col_info.get("is_investigation_target", False)
+            inv_label    = "Investigation" if is_inv else "Isolated"
+            inv_color    = "#22c55e" if is_inv else "#a855f7"
+            hcc[i].markdown(
+                f'<div style="background:{color}0d;border:1px solid {color}44;'
+                f'border-left:4px solid {color};border-radius:8px;padding:10px 14px">'
+                f'<div style="color:{color};font-size:11px;font-family:monospace;'
+                f'font-weight:700;margin-bottom:4px">{display_name}</div>'
+                f'<div style="color:#e2e8f0;font-size:18px;font-weight:700">{vectors:,}</div>'
+                f'<div style="color:#64748b;font-size:9px;margin-bottom:6px">vectors</div>'
+                f'<div style="background:{inv_color}22;color:{inv_color};'
+                f'border:1px solid {inv_color}44;border-radius:10px;'
+                f'padding:1px 7px;font-size:9px;font-weight:700;display:inline-block">'
+                f'{inv_label}</div>'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+    else:
         for name, count in colls.items():
             if name != "total":
                 st.markdown(f"- `{name}`: **{count:,}** vectors")
 
-    with col_r:
-        st.markdown("**Embedding Model**")
-        st.markdown(f"- Provider: **{health.get('embedding_provider','—')}**")
-        st.markdown(f"- Model: **`{health.get('embedding_model','—')}`**")
-        st.markdown(f"- Initialized: **{'✅ Yes' if health.get('is_initialized') else '❌ No'}**")
-        st.markdown(f"- Last Build: **{_fmt_ts(health.get('last_build_time'))}**")
+    st.markdown("---")
+    st.markdown("**Embedding Model**")
+    em1, em2, em3, em4 = st.columns(4)
+    em1.markdown(f"Provider: **{health.get('embedding_provider','—')}**")
+    em2.markdown(f"Model: **`{health.get('embedding_model','—')}`**")
+    em3.markdown(f"Initialized: **{'✅ Yes' if health.get('is_initialized') else '❌ No'}**")
+    em4.markdown(f"Last Build: **{_fmt_ts(health.get('last_build_time'))}**")
 
     # KB Generator status
     kb_gen = health.get("kb_generator") or {}

@@ -34,7 +34,17 @@ from typing import Any, Generator
 
 logger = logging.getLogger("evaluation_store")
 
-_DB_PATH = Path(os.getenv("EVALUATION_DB_PATH", "evaluation.db"))
+# _DB_PATH is intentionally a function, not a module-level constant.
+# The old pattern  Path(os.getenv("EVALUATION_DB_PATH", "evaluation.db"))
+# used a bare relative path that resolved to CWD at import time — wrong when
+# the process is launched from a directory other than the ai-service root.
+_PROJECT_ROOT = Path(__file__).parent
+
+
+def _db_path() -> Path:
+    """Return the resolved evaluation DB path — evaluated fresh on every call."""
+    raw = os.getenv("EVALUATION_DB_PATH", "").strip()
+    return Path(raw if raw else str(_PROJECT_ROOT / "evaluation.db")).resolve()
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS evaluations (
@@ -112,7 +122,7 @@ CREATE INDEX IF NOT EXISTS idx_case_category ON case_library(email_category);
 @contextmanager
 def _conn() -> Generator[sqlite3.Connection, None, None]:
     """Context manager: open, yield, commit/rollback, close."""
-    con = sqlite3.connect(str(_DB_PATH), timeout=10, check_same_thread=False)
+    con = sqlite3.connect(str(_db_path()), timeout=10, check_same_thread=False)
     con.row_factory = sqlite3.Row
     try:
         yield con
@@ -126,9 +136,11 @@ def _conn() -> Generator[sqlite3.Connection, None, None]:
 
 def init_db() -> None:
     """Create tables if they don't exist. Safe to call multiple times."""
+    p = _db_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
     with _conn() as con:
         con.executescript(_SCHEMA)
-    logger.info("EvaluationStore initialised at %s", _DB_PATH)
+    logger.info("EvaluationStore initialised at %s", p)
 
 
 # =============================================================================

@@ -28,22 +28,16 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 from observability import get_current_trace
-from llm_router import LLMRouter
-from kb_registry import get_kb_instance
+from core.ai_gateway import get_ai_gateway as _get_gateway
 
 logger = logging.getLogger(__name__)
 
-# Giá trị fallback cho logging/metadata — model thực tế đọc từ LLMRouter/config.yaml
-_EXPERT_MODEL = LLMRouter.get_active_config().get("expert", {}).get("model", "qwen2.5:7b")
-
-
-def _get_kb():
-    """Trả về LocalKnowledgeBase singleton từ kb_registry (thread-safe, no race condition)."""
-    return get_kb_instance(embedding_model="bge-m3")
+# Giá trị fallback cho logging/metadata — model thực tế đọc từ AIGateway config
+_EXPERT_MODEL = _get_gateway().get_active_config().get("expert", {}).get("model", "qwen2.5:7b")
 
 
 def _get_llm():
-    return LLMRouter.get("expert")
+    return _get_gateway().get_llm("expert")
 
 
 def _build_query(state: AgentState) -> str:
@@ -66,15 +60,9 @@ def _fmt_chunks(chunks: list[dict]) -> str:
 @traceable(name="RAG Query", run_type="retriever")
 def _rag_query(collection: str, query: str, top_k: int) -> list[dict]:
     """
-    Traceable RAG retrieval.
-    Ưu tiên Parent-Child query để trả về ngữ cảnh đầy đủ cho LLM.
+    Traceable RAG retrieval via AIGateway.
     """
-    kb = _get_kb()
-    # Dùng parent-child query nếu có parent docs trong store
-    try:
-        chunks = kb.query_knowledge_parent_context(collection, query, top_k=top_k)
-    except Exception:
-        chunks = kb.query_knowledge(collection, query, top_k=top_k)
+    chunks = _get_gateway().retrieve(query, collection, top_k=top_k)
 
     logger.info("RAG [%s] top_k=%d → %d chunks", collection, top_k, len(chunks))
 

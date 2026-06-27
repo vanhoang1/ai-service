@@ -66,6 +66,16 @@ logger = logging.getLogger("app")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # ── Metadata DB (must be first — all KB endpoints depend on it) ──────────
+    from kb_meta_db import init_db as _init_meta_db
+    _init_meta_db()   # raises immediately on invalid path or SQLite failure
+
+    # ── Gateway init (must follow DB — agents depend on it) ──────────────────
+    from core.ai_gateway.factory import create_gateway
+    from core.ai_gateway import set_ai_gateway
+    _gw = create_gateway()
+    set_ai_gateway(_gw)
+
     # ── Startup ──────────────────────────────────────────────────────────────
     logger.info("Starting data ingestion pipeline...")
     try:
@@ -107,6 +117,12 @@ async def lifespan(app: FastAPI):
     yield  # server is running
 
     # ── Shutdown ─────────────────────────────────────────────────────────────
+    logger.info("Closing AI gateway...")
+    try:
+        _gw.close()
+    except Exception as exc:
+        logger.error("Gateway close error: %s", exc)
+
     logger.info("Stopping workspace manager...")
     try:
         get_workspace_manager().stop()

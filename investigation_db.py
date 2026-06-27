@@ -18,8 +18,19 @@ from typing import Optional
 
 logger = logging.getLogger("investigation_db")
 
-WORK_DIR = Path(os.getenv("WORK_DIR", r"D:\Work"))
-DB_PATH  = WORK_DIR / "investigation.db"
+
+# Runtime path resolvers — never frozen at import time.
+# WORK_DIR and DB_PATH were previously module-level constants built from
+# os.getenv at import time; that pattern fails if .env is loaded after this
+# module is imported in a test or standalone context.
+def _work_dir() -> Path:
+    """Return the configured work directory — resolved fresh on every call."""
+    return Path(os.getenv("WORK_DIR", r"D:\Work"))
+
+
+def _db_path() -> Path:
+    """Return the investigation DB path — resolved fresh on every call."""
+    return _work_dir() / "investigation.db"
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS investigations (
@@ -68,8 +79,8 @@ CREATE INDEX IF NOT EXISTS idx_inv_received_at      ON investigations(received_a
 # ── Internal ──────────────────────────────────────────────────────────────────
 
 def _connect() -> sqlite3.Connection:
-    WORK_DIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
+    _work_dir().mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(_db_path()), check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -81,7 +92,7 @@ def init_db() -> None:
     try:
         with _connect() as conn:
             conn.executescript(_DDL)
-        logger.debug("InvestigationDB ready: %s", DB_PATH)
+        logger.debug("InvestigationDB ready: %s", _db_path())
     except Exception as exc:
         logger.error("InvestigationDB init failed: %s", exc)
 

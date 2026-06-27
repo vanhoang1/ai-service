@@ -28,12 +28,9 @@ from langchain_text_splitters import Language, RecursiveCharacterTextSplitter
 from langchain_chroma import Chroma
 from langchain_ollama import OllamaEmbeddings
 
-# ── Logging cơ bản ────────────────────────────────────────────────────────────
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S",
-)
+# Logging is configured once by app.py (logging.basicConfig in lifespan).
+# Calling basicConfig here was a module-level side effect that could override
+# the app-wide logging config when vector_store is imported before app.py runs.
 logger = logging.getLogger("vector_store")
 
 # kb_config must be imported before any path is resolved so that
@@ -48,10 +45,11 @@ from kb_config import get_kb_path
 # New code should call kb_config.get_kb_path() directly for runtime resolution.
 CHROMA_BASE_PATH = get_kb_path()
 
-# Tên 3 collection chính
+# Tên 4 collection chính
 BUSINESS_COLLECTION  = "business_collection"
 CODE_COLLECTION      = "source_code_collection"
 TECHNICAL_COLLECTION = "technical_collection"   # generated documentation from kb_generator
+PROMPT_COLLECTION    = "prompt_collection"       # agent prompts, workflow docs — never in retrieval
 
 # Thông số chunking — tài liệu nghiệp vụ
 BUSINESS_CHUNK_SIZE = 1000
@@ -195,15 +193,13 @@ class LocalKnowledgeBase:
         """
         # Thiết lập đường dẫn lưu trữ — always call get_kb_path() at init time
         # so that a runtime change to KB_CHROMA_PATH is reflected for new instances.
-        self._base_path          = Path(chroma_base_path) if chroma_base_path else get_kb_path()
-        self._business_db_path   = self._base_path / BUSINESS_COLLECTION
-        self._code_db_path       = self._base_path / CODE_COLLECTION
-        self._technical_db_path  = self._base_path / TECHNICAL_COLLECTION
+        self._base_path = Path(chroma_base_path) if chroma_base_path else get_kb_path()
 
-        # Tạo thư mục nếu chưa có
-        self._business_db_path.mkdir(parents=True, exist_ok=True)
-        self._code_db_path.mkdir(parents=True, exist_ok=True)
-        self._technical_db_path.mkdir(parents=True, exist_ok=True)
+        # Phase 10: create dirs for ALL registered collections dynamically.
+        # Adding a new collection to kb_collection_registry.REGISTRY auto-creates its dir here.
+        from kb_collection_registry import REGISTRY as _REG
+        for _col_name in _REG:
+            (_col_path := self._base_path / _col_name).mkdir(parents=True, exist_ok=True)
 
         logger.info("ChromaDB lưu tại: %s", self._base_path)
 
@@ -214,10 +210,9 @@ class LocalKnowledgeBase:
             model=embedding_model,
         )
 
-        # Lazy-init: store chỉ được tạo khi thực sự cần
-        self._business_store:   Optional[Chroma] = None
-        self._code_store:       Optional[Chroma] = None
-        self._technical_store:  Optional[Chroma] = None
+        # Phase 10: single store-cache dict — keyed by canonical collection name.
+        # _resolve_store() creates Chroma instances lazily on first access.
+        self._store_cache: dict[str, Optional[Chroma]] = {}
 
         # SQLite cho Parent-Child chunking: lưu parent docs
         self._parent_db_path = self._base_path / "parent_docs.db"
@@ -235,9 +230,9 @@ class LocalKnowledgeBase:
         Chroma store objects remain on this instance; chromadb can then fully
         release its SQLite file handles when the cache is cleared.
         """
-        self._business_store  = None
-        self._technical_store = None
-        self._code_store      = None
+        # Clear all lazily-cached Chroma store references (Phase 10 dynamic cache)
+        for key in list(self._store_cache):
+            self._store_cache[key] = None
 
     # ── Parent DB (SQLite) ────────────────────────────────────────────────────
 
@@ -291,67 +286,52 @@ class LocalKnowledgeBase:
         except Exception:
             return 1
 
-    # ── Lazy property: business store ────────────────────────────────────────
-
-    @property
-    def _get_business_store(self) -> Chroma:
-        """Trả về business ChromaDB store, tạo mới nếu chưa khởi tạo."""
-        if self._business_store is None:
-            self._business_store = Chroma(
-                collection_name=BUSINESS_COLLECTION,
-                embedding_function=self._embeddings,
-                persist_directory=str(self._business_db_path),
-            )
-            logger.debug("Business store khởi tạo tại: %s", self._business_db_path)
-        return self._business_store
-
-    # ── Lazy property: technical store (generated docs from kb_generator) ──────
-
-    @property
-    def _get_technical_store(self) -> Chroma:
-        """Trả về technical_collection ChromaDB store (generated documentation)."""
-        if self._technical_store is None:
-            self._technical_store = Chroma(
-                collection_name=TECHNICAL_COLLECTION,
-                embedding_function=self._embeddings,
-                persist_directory=str(self._technical_db_path),
-            )
-            logger.debug("Technical store khởi tạo tại: %s", self._technical_db_path)
-        return self._technical_store
-
-    # ── Lazy property: code store ─────────────────────────────────────────────
-
-    @property
-    def _get_code_store(self) -> Chroma:
-        """Trả về source code ChromaDB store, tạo mới nếu chưa khởi tạo."""
-        if self._code_store is None:
-            self._code_store = Chroma(
-                collection_name=CODE_COLLECTION,
-                embedding_function=self._embeddings,
-                persist_directory=str(self._code_db_path),
-            )
-            logger.debug("Code store khởi tạo tại: %s", self._code_db_path)
-        return self._code_store
-
-    # ── Hàm nội bộ: lấy store theo tên collection ────────────────────────────
+    # ── Phase 10: Dynamic store resolution from registry ─────────────────────
+    #    _resolve_store() is the ONLY place that creates Chroma instances.
+    #    Adding a new collection to kb_collection_registry.REGISTRY is sufficient
+    #    — no code change required here.
 
     def _resolve_store(self, collection_name: str) -> Chroma:
         """
-        Ánh xạ tên collection thành đối tượng Chroma tương ứng.
-        Hỗ trợ tên đầy đủ hoặc tên tắt ('business', 'code').
+        Return (lazily creating if needed) the Chroma store for `collection_name`.
+        Accepts canonical names ("business_collection") and short aliases ("business").
+        Raises ValueError for unregistered names.
         """
-        name = collection_name.lower().strip()
-        if name in (BUSINESS_COLLECTION, "business"):
-            return self._get_business_store
-        if name in (CODE_COLLECTION, "code", "source_code"):
-            return self._get_code_store
-        if name in (TECHNICAL_COLLECTION, "technical"):
-            return self._get_technical_store
-        raise ValueError(
-            f"Collection '{collection_name}' không hợp lệ. "
-            f"Chỉ chấp nhận: '{BUSINESS_COLLECTION}', '{CODE_COLLECTION}', "
-            f"hoặc '{TECHNICAL_COLLECTION}'"
-        )
+        from kb_collection_registry import resolve_name, REGISTRY
+        name = resolve_name(collection_name)
+        if name not in REGISTRY:
+            raise ValueError(
+                f"Collection '{collection_name}' không hợp lệ. "
+                f"Registered: {', '.join(REGISTRY)}"
+            )
+        if self._store_cache.get(name) is None:
+            db_path = self._base_path / name
+            db_path.mkdir(parents=True, exist_ok=True)
+            self._store_cache[name] = Chroma(
+                collection_name=name,
+                embedding_function=self._embeddings,
+                persist_directory=str(db_path),
+            )
+            logger.debug("Store created: %s → %s", name, db_path)
+        return self._store_cache[name]
+
+    # ── Backward-compat properties (used by api/v1/kb.py + tests) ────────────
+
+    @property
+    def _get_business_store(self) -> Chroma:
+        return self._resolve_store(BUSINESS_COLLECTION)
+
+    @property
+    def _get_technical_store(self) -> Chroma:
+        return self._resolve_store(TECHNICAL_COLLECTION)
+
+    @property
+    def _get_code_store(self) -> Chroma:
+        return self._resolve_store(CODE_COLLECTION)
+
+    @property
+    def _get_prompt_store(self) -> Chroma:
+        return self._resolve_store(PROMPT_COLLECTION)
 
     # =========================================================================
     # PHƯƠNG THỨC 2: ingest_business_docs
@@ -694,7 +674,7 @@ class LocalKnowledgeBase:
 
         Each chunk is a GeneratedChunk dataclass with:
           .content    — Markdown section text
-          .collection — "business_collection" | "technical_collection"
+          .collection — "business_collection" | "technical_collection" | "source_code_collection" | "prompt_collection"
           .metadata   — source_type, document_type, module, source_file, heading, …
 
         Before embedding, deletes any existing chunks with the same source_file + doc_file
@@ -1081,17 +1061,27 @@ class LocalKnowledgeBase:
             return []
 
     def collection_stats(self) -> dict:
-        """Trả về số lượng document trong mỗi collection để kiểm tra nhanh."""
-        stats = {}
-        try:
-            stats[BUSINESS_COLLECTION] = self._get_business_store._collection.count()
-        except Exception as exc:
-            stats[BUSINESS_COLLECTION] = f"Lỗi: {exc}"
-        try:
-            stats[CODE_COLLECTION] = self._get_code_store._collection.count()
-        except Exception as exc:
-            stats[CODE_COLLECTION] = f"Lỗi: {exc}"
+        """Return vector count for every registered collection (Phase 10 — registry-driven)."""
+        from kb_collection_registry import REGISTRY
+        stats: dict[str, int | str] = {}
+        for col_name in REGISTRY:
+            try:
+                stats[col_name] = self._resolve_store(col_name)._collection.count()
+            except Exception as exc:
+                stats[col_name] = f"Lỗi: {exc}"
         return stats
+
+    def search(
+        self,
+        query: str,
+        collection_name: str = "business_collection",
+        n_results: int = 5,
+    ) -> List[dict]:
+        """
+        Convenience wrapper around query_knowledge() used by admin_subgraph and
+        knowledge_retrieval.  Signature matches callers: (query, collection_name=, n_results=).
+        """
+        return self.query_knowledge(collection_name=collection_name, query=query, top_k=n_results)
 
     def clear_collection(self, collection_name: str, batch_size: int = 500) -> None:
         """

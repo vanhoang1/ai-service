@@ -28,13 +28,13 @@ load_dotenv(Path(__file__).parent.parent / ".env")
 from langsmith import traceable
 
 from agents.state import AgentState, Category
-from llm_router import LLMRouter
+from core.ai_gateway import get_ai_gateway as _get_gateway
 
 logger = logging.getLogger(__name__)
 
 # ── Cấu hình model ────────────────────────────────────────────────────────────
-# Giá trị mặc định chỉ dùng cho logging/metadata — model thực tế đọc từ LLMRouter
-_INTAKE_MODEL = LLMRouter.get_active_config().get("intake", {}).get("model", "hermes3:8b")
+# Giá trị mặc định chỉ dùng cho logging/metadata — model thực tế đọc từ AIGateway
+_INTAKE_MODEL = _get_gateway().get_active_config().get("intake", {}).get("model", "hermes3:8b")
 
 # ── System Prompt ─────────────────────────────────────────────────────────────
 # Viết bằng tiếng Anh để model hiểu instruction chính xác nhất.
@@ -199,7 +199,7 @@ def intake_agent(state: AgentState) -> dict:
     llm_error: str | None = None
 
     try:
-        llm = LLMRouter.get("intake")
+        llm = _get_gateway().get_llm("intake")
         messages = [
             ("system", _SYSTEM_PROMPT),
             ("human", f"Phân tích email sau và trả về JSON:\n\n{email_excerpt}"),

@@ -46,7 +46,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 import kb_meta_db as meta
-from kb_meta_db import PRIORITY_WEIGHTS, UPLOADS_DIR, try_acquire_index_lock, release_index_lock
+from kb_meta_db import PRIORITY_WEIGHTS, try_acquire_index_lock, release_index_lock
 
 router = APIRouter(prefix="/api/v1/kb", tags=["knowledge-base"])
 
@@ -260,11 +260,13 @@ def _run_reindex(task_id: str, doc_id: str, saved_path: Path, priority: str) -> 
 # ── Helper: delete ChromaDB chunks by document_id ────────────────────────────
 
 def _delete_chroma_by_doc_id(kb, doc_id: str) -> int:
-    """Delete all ChromaDB chunks whose metadata.document_id == doc_id."""
+    """Delete all ChromaDB chunks whose metadata.document_id == doc_id (all collections)."""
+    from kb_collection_registry import all_collection_names
     deleted = 0
-    for store in (kb._get_business_store, kb._get_technical_store, kb._get_code_store):
+    for col_name in all_collection_names():
         try:
-            col = store._collection
+            store = kb._resolve_store(col_name)
+            col   = store._collection
             results = col.get(where={"document_id": doc_id}, include=[])
             ids = results.get("ids", [])
             if ids:
@@ -275,19 +277,45 @@ def _delete_chroma_by_doc_id(kb, doc_id: str) -> int:
     return deleted
 
 
-# ── ChromaDB stats ────────────────────────────────────────────────────────────
+# ── ChromaDB stats (Phase 5/10 — registry-driven, 4 collections) ─────────────
 
 def _chroma_stats() -> dict:
-    """Counts from ChromaDB collections directly (not from meta DB)."""
+    """
+    Vector counts from ChromaDB — one entry per registered collection.
+    Returns:
+      {
+        "business": int, "technical": int, "source_code": int, "prompt": int,
+        "by_collection": {"business_collection": int, ...},
+        "total": int
+      }
+    """
+    from kb_collection_registry import REGISTRY
     try:
         from kb_registry import get_kb_instance
         kb = get_kb_instance()
-        biz  = kb._get_business_store._collection.count()
-        tech = kb._get_technical_store._collection.count()
-        code = kb._get_code_store._collection.count()
-        return {"business": biz, "technical": tech, "source_code": code, "total": biz + tech + code}
+        by_col: dict[str, int] = {}
+        for col_name in REGISTRY:
+            try:
+                by_col[col_name] = kb._resolve_store(col_name)._collection.count()
+            except Exception:
+                by_col[col_name] = 0
+        total = sum(by_col.values())
+        # Short-name aliases for backward compat
+        return {
+            "business":     by_col.get("business_collection",    0),
+            "technical":    by_col.get("technical_collection",   0),
+            "source_code":  by_col.get("source_code_collection", 0),
+            "prompt":       by_col.get("prompt_collection",      0),
+            "by_collection": by_col,
+            "total":        total,
+        }
     except Exception:
-        return {"business": 0, "technical": 0, "source_code": 0, "total": 0}
+        from kb_collection_registry import all_collection_names
+        return {
+            "business": 0, "technical": 0, "source_code": 0, "prompt": 0,
+            "by_collection": {c: 0 for c in all_collection_names()},
+            "total": 0,
+        }
 
 
 def _chroma_size_bytes() -> int:
@@ -303,6 +331,26 @@ def _chroma_size_bytes() -> int:
             except Exception:
                 pass
     return total
+
+
+def _collections_detail(chroma_stats: dict) -> list[dict]:
+    """
+    Phase 5: return per-collection detail list for dashboard cards.
+    Each entry: {name, display_name, display_color, description, vectors, is_investigation_target}
+    """
+    from kb_collection_registry import REGISTRY
+    by_col = chroma_stats.get("by_collection", {})
+    detail = []
+    for col_name, spec in REGISTRY.items():
+        detail.append({
+            "name":                    col_name,
+            "display_name":            spec.display_name,
+            "display_color":           spec.display_color,
+            "description":             spec.description,
+            "vectors":                 by_col.get(col_name, 0),
+            "is_investigation_target": spec.is_investigation_target,
+        })
+    return detail
 
 
 # =============================================================================
@@ -344,7 +392,7 @@ async def kb_status():
             "documents":       doc_count,
             "chunks":          chunk_count,
             "vectors":         vec_count,
-            "collections":     3,
+            "collections":     len(chroma_stats),
             "embedding_model": os.getenv("LLM_EMBEDDING_MODEL", "bge-m3"),
         },
         # Physical storage (what disk holds)
@@ -364,7 +412,9 @@ async def kb_status():
         "size_bytes":      total_bytes,
         "size_gb":         round(total_bytes / (1024**3), 3),
         "last_updated":    db_stats.get("last_updated"),
+        # Phase 5: per-collection breakdown with display metadata
         "collections":     chroma_stats,
+        "collections_detail": _collections_detail(chroma_stats),
         "doc_status": {
             "ready":      db_stats.get("ready_count", 0) or 0,
             "processing": db_stats.get("processing_count", 0) or 0,
@@ -479,14 +529,15 @@ async def kb_upload(
         raise HTTPException(status_code=400, detail=f"Invalid priority: {priority}")
 
     # Save file
-    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    _uploads = meta.get_uploads_dir()
+    _uploads.mkdir(parents=True, exist_ok=True)
     content = await file.read()
     file_size = len(content)
 
     import uuid as _uuid
     doc_id    = str(_uuid.uuid4())
     safe_name = f"{doc_id}_{Path(file.filename or 'upload').name}"
-    save_path = UPLOADS_DIR / safe_name
+    save_path = _uploads / safe_name
     save_path.write_bytes(content)
 
     # Insert metadata record directly with our doc_id
@@ -625,9 +676,10 @@ async def kb_reset(req: ResetRequest):
     details["cleared_collections"] = cleared_collections
 
     # ── 2. Delete uploaded files ───────────────────────────────────────────────
-    if UPLOADS_DIR.exists():
-        shutil.rmtree(UPLOADS_DIR, ignore_errors=True)
-        UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    _uploads = meta.get_uploads_dir()
+    if _uploads.exists():
+        shutil.rmtree(_uploads, ignore_errors=True)
+        _uploads.mkdir(parents=True, exist_ok=True)
 
     # ── 3. Wipe metadata DB ───────────────────────────────────────────────────
     n_docs = meta.delete_all_documents()
@@ -939,6 +991,17 @@ async def kb_rebuild_status():
         raise HTTPException(status_code=500, detail=str(exc))
 
 
+# ── POST /kb/smoke-test ───────────────────────────────────────────────────────
+@router.post("/smoke-test")
+async def kb_smoke_test():
+    """Run post-rebuild smoke tests against the live KB."""
+    try:
+        from kb_smoke_tests import run_smoke_tests
+        return run_smoke_tests(caller="api_smoke_test")
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
 # ── GET /kb/debug ─────────────────────────────────────────────────────────────
 @router.get("/debug")
 async def kb_debug():
@@ -968,26 +1031,22 @@ async def kb_debug():
         from kb_registry import get_kb_instance
         kb = get_kb_instance()
 
-        _col_map = {
-            "business_collection":  "business",
-            "technical_collection": "technical",
-            "source_code_collection": "source_code",
-        }
-        for col_label, col_key in _col_map.items():
+        # Phase 10: derive from registry — adding a collection auto-appears here
+        from kb_collection_registry import all_collection_names
+        for col_name in all_collection_names():
             try:
-                store = kb._resolve_store(col_key)
+                store = kb._resolve_store(col_name)
                 count = store._collection.count()
                 name  = store._collection.name
-                collections[col_label] = {"name": name, "count": count}
+                collections[col_name] = {"name": name, "count": count}
                 total_vectors += count
             except Exception as exc:
-                collections[col_label] = {"name": "?", "count": 0, "error": str(exc)}
+                collections[col_name] = {"name": "?", "count": 0, "error": str(exc)}
 
     except Exception as exc:
         collections = {"error": str(exc)}
 
     # — Metadata DB ────────────────────────────────────────────────────────────
-    from kb_meta_db import DB_PATH as META_DB_PATH, UPLOADS_DIR as UPLOADS_PATH
     db_stats = meta.get_stats()
 
     # — KB Generator status ────────────────────────────────────────────────────
@@ -1012,8 +1071,8 @@ async def kb_debug():
     return {
         "active_kb_path":        str(chroma_path),
         "active_collections":    collections,
-        "meta_db_path":          str(META_DB_PATH),
-        "uploads_dir":           str(UPLOADS_PATH),
+        "meta_db_path":          str(meta.get_db_path()),
+        "uploads_dir":           str(meta.get_uploads_dir()),
         "document_count":        db_stats.get("total_documents", 0) or 0,
         "chunk_count":           total_vectors,
         "vector_count":          total_vectors,

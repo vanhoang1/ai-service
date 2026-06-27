@@ -68,23 +68,15 @@ async def delete_history_run(run_id: str) -> dict:
 
 @router.get("/kb/health")
 async def kb_health() -> dict:
-    """Check ChromaDB vector store collection health."""
+    """Check vector store health via AIGateway."""
     try:
-        from kb_registry import get_kb_instance
-        kb     = get_kb_instance()
-        stats: dict = {}
-        total  = 0
-        for col in ("business", "technical", "source_code"):
-            try:
-                count = kb._resolve_store(col)._collection.count()
-                stats[col] = {"count": count, "ok": True}
-                total += count
-            except Exception as exc:
-                stats[col] = {"count": 0, "ok": False, "error": str(exc)}
+        from core.ai_gateway import get_ai_gateway
+        gw_health = get_ai_gateway().health()
+        kb_info   = gw_health.get("kb", {})
         return {
-            "ok":            all(v["ok"] for v in stats.values()),
-            "total_vectors": total,
-            "collections":   stats,
+            "ok":            kb_info.get("status") == "ok",
+            "total_vectors": kb_info.get("total_vectors", 0),
+            "latency_ms":    kb_info.get("latency_ms", 0),
         }
     except Exception as exc:
         return {"ok": False, "error": str(exc), "total_vectors": 0, "collections": {}}
@@ -105,10 +97,8 @@ async def test_retrieval(req: RetrievalRequest) -> dict:
     """Test retrieval quality for a free-form query."""
     t0 = time.perf_counter()
     try:
-        from kb_registry import get_kb_instance
-        kb      = get_kb_instance()
-        # query_knowledge(collection_name, query, top_k) — collection is first arg
-        results = kb.query_knowledge(req.collection, req.query, top_k=req.top_k)
+        from core.ai_gateway import get_ai_gateway
+        results = get_ai_gateway().retrieve(req.query, req.collection, top_k=req.top_k)
         elapsed = round((time.perf_counter() - t0) * 1000, 1)
         return {
             "ok":          True,
@@ -156,8 +146,8 @@ Reply with ONLY valid JSON (no markdown fences):
 async def analyze_failure(req: AnalysisRequest) -> dict:
     """Use the project LLM to analyze a test failure and suggest a root cause fix."""
     try:
-        from llm_router import LLMRouter
-        llm    = LLMRouter.get("intake")
+        from core.ai_gateway import get_ai_gateway
+        llm    = get_ai_gateway().get_llm("intake")
         stdout = f"\nCaptured output:\n{req.stdout[:400]}" if req.stdout else ""
         prompt = _ANALYSIS_PROMPT.format(
             test_name = req.test_name,

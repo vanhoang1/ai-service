@@ -91,10 +91,6 @@ class SemanticCache:
         self._db          = str(db_path)
         self._threshold   = similarity_threshold
         self._ttl         = ttl_seconds
-        self._emb_model   = embedding_model
-        self._emb_url     = ollama_base_url
-        self._embeddings  = None
-        self._emb_lock    = threading.Lock()
         self._db_lock     = threading.Lock()
         self._hits        = 0
         self._misses      = 0
@@ -126,25 +122,12 @@ class SemanticCache:
         conn.row_factory = sqlite3.Row
         return conn
 
-    # ── Embedding (lazy init) ─────────────────────────────────────────────────
-
-    def _get_embeddings(self):
-        with self._emb_lock:
-            if self._embeddings is None:
-                from langchain_ollama import OllamaEmbeddings
-                logger.info(
-                    "SemanticCache: khởi tạo OllamaEmbeddings model='%s'",
-                    self._emb_model,
-                )
-                self._embeddings = OllamaEmbeddings(
-                    base_url=self._emb_url,
-                    model=self._emb_model,
-                )
-        return self._embeddings
+    # ── Embedding (via AIGateway) ─────────────────────────────────────────────
 
     def _embed(self, text: str) -> np.ndarray:
-        raw = self._get_embeddings().embed_query(text)
-        return np.array(raw, dtype=np.float32)
+        from core.ai_gateway import get_ai_gateway
+        vec = get_ai_gateway().embed([text])
+        return np.array(vec[0] if vec else [], dtype=np.float32)
 
     # ── Cosine similarity ─────────────────────────────────────────────────────
 

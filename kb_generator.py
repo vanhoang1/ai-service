@@ -81,15 +81,9 @@ FINGERPRINT_DB      = DOCUMENT_ROOT / "cache" / "fingerprints.db"
 KB_INITIALIZED_FLAG = DOCUMENT_ROOT / "cache" / "kb_initialized.flag"
 
 # knowledge/ subdirectory → ChromaDB collection
-_SUBDIR_COLLECTION: dict[str, str] = {
-    "business":     "business_collection",
-    "workflows":    "business_collection",
-    "technical":    "technical_collection",
-    "api":          "technical_collection",
-    "database":     "technical_collection",
-    "architecture": "technical_collection",
-    "generated":    "technical_collection",
-}
+# Phase 10: derived from kb_collection_registry.SUBDIR_TO_COLLECTION at import time.
+# To add a new subdir: add it to ingestion_subdirs in the matching CollectionSpec.
+from kb_collection_registry import SUBDIR_TO_COLLECTION as _SUBDIR_COLLECTION
 
 # Source file extensions considered for analysis
 _CODE_EXTS  = {".py", ".js", ".ts"}
@@ -117,7 +111,7 @@ _MAX_SECTION_CHARS = 800
 class GeneratedChunk:
     """One semantic chunk from a generated Markdown document."""
     content:     str
-    collection:  str   # "business_collection" or "technical_collection"
+    collection:  str   # "business_collection" | "technical_collection" | "source_code_collection" | "prompt_collection"
     metadata:    dict  # source_type, document_type, module, source_file, heading, …
 
 @dataclass
@@ -1073,6 +1067,67 @@ class KBGeneratorManager:
                 self._status.progress    = 100
                 self._status.last_result = result
 
+    # ── Internal: infer rich metadata for prompt_collection chunks ───────────
+
+    @staticmethod
+    def _infer_prompt_metadata(path: Path, content: str, nodes: list[str]) -> dict:
+        """
+        Infer prompt-specific metadata for chunks landing in prompt_collection.
+
+        Returned dict is merged into base_meta before chunking so every chunk
+        gets: prompt_type, graph, graph_node, stage, owner, version.
+        """
+        stem    = path.stem.lower()
+        snippet = content[:600].lower()
+
+        # prompt_type
+        if "system_message" in snippet or "systemprompt" in snippet:
+            prompt_type = "system_prompt"
+        elif "planning" in stem or "def plan" in snippet:
+            prompt_type = "planning_prompt"
+        elif "review" in stem or "evaluator" in stem:
+            prompt_type = "review_prompt"
+        elif "developer" in stem or "builder" in stem:
+            prompt_type = "developer_prompt"
+        elif "stategraph" in snippet or "add_node" in snippet:
+            prompt_type = "workflow"
+        elif "agent" in stem or "analyst" in stem:
+            prompt_type = "agent"
+        else:
+            prompt_type = "workflow"
+
+        # graph
+        if any(k in stem for k in ("admin_subgraph", "investigation")):
+            graph = "investigation_graph"
+        elif "orchestrator" in stem:
+            graph = "orchestrator_graph"
+        elif "user_subgraph" in stem:
+            graph = "user_graph"
+        else:
+            graph = path.stem
+
+        # graph_node (primary node from static analysis or file stem)
+        graph_node = nodes[0] if nodes else path.stem
+
+        # stage
+        if "init" in snippet[:200] or "planning" in snippet[:200]:
+            stage = "init"
+        elif "validate" in snippet[:200]:
+            stage = "validate"
+        elif "dispatch" in snippet[:200]:
+            stage = "dispatch"
+        else:
+            stage = "analysis"
+
+        return {
+            "prompt_type": prompt_type,
+            "graph":       graph,
+            "graph_node":  graph_node,
+            "stage":       stage,
+            "owner":       graph_node,
+            "version":     "1.0",
+        }
+
     # ── Internal: process one source file → (doc_path, chunks) ───────────────
 
     def _process_file(self, path: Path, ftype: str) -> Optional[tuple[Path, list[GeneratedChunk]]]:
@@ -1102,7 +1157,9 @@ class KBGeneratorManager:
                 markdown = gen.generate_flow_doc(path, content)
             doc_subdir    = "workflows"
             document_type = "workflow"
-            collection    = "business_collection"
+            collection    = "prompt_collection"
+            # Extract node list for prompt metadata (static analysis only)
+            _nodes = list(LangGraphDocumenter._ADD_NODE.findall(content))
 
         # ── Route / API files ─────────────────────────────────────────────────
         elif ftype == "route" and GEN_API_CATALOG:
@@ -1151,7 +1208,7 @@ class KBGeneratorManager:
         doc_path.write_text(markdown, encoding="utf-8")
 
         # Chunk with rich metadata
-        base_meta = {
+        base_meta: dict = {
             "source_type":    "generated_document",
             "document_type":  document_type,
             "module":         path.stem,
@@ -1159,6 +1216,11 @@ class KBGeneratorManager:
             "doc_file":       str(doc_path),
             "collection":     collection,
         }
+        # Phase 1: inject prompt-specific metadata for prompt_collection chunks
+        if collection == "prompt_collection":
+            base_meta.update(
+                self._infer_prompt_metadata(path, content, locals().get("_nodes", []))
+            )
         chunks = SemanticMarkdownChunker.chunk(markdown, base_meta)
 
         logger.info(
@@ -1243,8 +1305,10 @@ class KBGeneratorManager:
     # ── Internal: create knowledge/ subdirectory tree ─────────────────────────
 
     def _ensure_dirs(self) -> None:
-        for d in ("business", "technical", "api", "database",
-                  "workflows", "architecture", "generated", "cache"):
+        # Phase 10: derive dir list from registry ingestion_subdirs + fixed dirs.
+        from kb_collection_registry import SUBDIR_TO_COLLECTION as _smap
+        dirs = set(_smap.keys()) | {"architecture", "generated", "cache"}
+        for d in sorted(dirs):
             (DOCUMENT_ROOT / d).mkdir(parents=True, exist_ok=True)
 
 

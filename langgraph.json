@@ -6,9 +6,8 @@
   ],
 
   "graphs": {
-    "orchestrator_graph":    "./graphs.py:orchestrator_graph",
-    "investigation_graph":   "./graphs.py:investigation_graph",
-    "ingestion_graph":       "./graphs.py:ingestion_graph"
+    "orchestrator_graph": "./graphs.py:orchestrator_graph",
+    "ingestion_graph":    "./graphs.py:ingestion_graph"
   },
 
   "env": ".env"
