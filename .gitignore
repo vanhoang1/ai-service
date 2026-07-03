@@ -24,6 +24,7 @@ env/
 
 # ChromaDB vector store (large binary, rebuilt on startup)
 chroma_db/
+chroma_db_build/
 
 # Knowledge base generated files and cache
 knowledge/cache/
