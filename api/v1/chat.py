@@ -110,7 +110,17 @@ async def chat(req: ChatRequest):
                 "payload":      {"session_id": req.session_id} if req.session_id else None,
             }
 
-            async for chunk in orchestrator_graph.astream(state_input, stream_mode="updates"):
+            # subgraphs=True is required: user_subgraph/admin_subgraph are compiled
+            # sub-graphs added as single nodes on orchestrator_graph, so without it
+            # "updates" chunks are only ever keyed by the top-level node name
+            # (Request_Classifier / user_subgraph) and inner nodes like
+            # Request_Intake / RAG_*_Expert / Guardrails_Response never appear.
+            # The trailing ns=() chunk keyed "user_subgraph" (the subgraph's
+            # aggregate output) is intentionally ignored below — its name matches
+            # neither branch, same as today.
+            async for ns, chunk in orchestrator_graph.astream(
+                state_input, stream_mode="updates", subgraphs=True
+            ):
                 for node_name, node_output in chunk.items():
                     # Intake node → emit classified event
                     if node_name in ("Request_Intake", "intake"):
